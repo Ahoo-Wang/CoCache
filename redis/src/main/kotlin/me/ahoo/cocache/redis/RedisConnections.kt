@@ -184,7 +184,7 @@ internal class RedisConnections(
                 call.completeExceptionally(e)
             }
         }
-        call.track(type, connection.dispatch(command))
+        call.dispatchIfActive(type) { connection.dispatch(command) }
     }
 
     private fun scriptArgs(
@@ -479,13 +479,15 @@ internal class RedisConnections(
     fun maxmemoryPolicies(): Map<String, String> {
         val connection = connection
         if (connection is StatefulRedisClusterConnection<ByteArray, ByteArray>) {
-            return connection.partitions
-                .filter { it.`is`(RedisClusterNode.NodeFlag.UPSTREAM) }
-                .associate { node ->
-                    val commands = connection.getConnection(node.uri.host, node.uri.port).async()
-                    val info = join(commands.info(MEMORY_SECTION).toCompletableFuture())
-                    "${node.uri.host}:${node.uri.port}" to maxmemoryPolicyOf(info)
-                }
+            val upstreams = connection.partitions.filter { it.`is`(RedisClusterNode.NodeFlag.UPSTREAM) }
+            if (upstreams.isEmpty()) {
+                throw RedisException("Redis Cluster has no upstream nodes to read maxmemory-policy from.")
+            }
+            return upstreams.associate { node ->
+                val commands = connection.getConnection(node.uri.host, node.uri.port).async()
+                val info = join(commands.info(MEMORY_SECTION).toCompletableFuture())
+                "${node.uri.host}:${node.uri.port}" to maxmemoryPolicyOf(info)
+            }
         }
         val standalone = connection as StatefulRedisConnection<ByteArray, ByteArray>
         val info = join(standalone.async().info(MEMORY_SECTION).toCompletableFuture())
@@ -631,30 +633,39 @@ internal class RedisConnections(
  * 取消时两条都完成：`EVAL` 只在 `EVALSHA` 结束之后才发出，完成已结束的命令什么也不做。
  */
 private class CommandCall<T> : CompletableFuture<T>() {
-    @Volatile
+    private val lock = Any()
     private var evalsha: RedisCommand<*, *, *>? = null
-
-    @Volatile
     private var eval: RedisCommand<*, *, *>? = null
 
     /**
-     * 按 [type] 记录 `dispatch` 返回的命令；调用已被取消时立即完成它（与 [cancel] 并发时，两边至少有一方看到对方的写入）。
+     * 未取消时发出命令并按 [type] 记录 `dispatch` 返回的最外层命令；与 [cancel] 互斥，避免超时取消与 `NOSCRIPT` 回退竞态时
+     * 在取消之后仍发出 `EVAL`（I-12）。同一线程在 `dispatch` 期间重入调用了 [cancel] 时立即完成该命令。
      */
-    fun track(type: CommandType, command: RedisCommand<*, *, *>) {
-        if (type == CommandType.EVAL || type == CommandType.EVAL_RO) {
-            eval = command
-        } else {
-            evalsha = command
+    fun dispatchIfActive(type: CommandType, dispatch: () -> RedisCommand<*, *, *>) {
+        val lateAbort: RedisCommand<*, *, *>?
+        synchronized(lock) {
+            if (isCancelled) {
+                return
+            }
+            val dispatched = dispatch()
+            if (type == CommandType.EVAL || type == CommandType.EVAL_RO) {
+                eval = dispatched
+            } else {
+                evalsha = dispatched
+            }
+            lateAbort = if (isCancelled) dispatched else null
         }
-        if (isCancelled) {
-            abort(command)
-        }
+        lateAbort?.let(::abort)
     }
 
     override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
-        val cancelled = super.cancel(mayInterruptIfRunning)
-        // 只在取消（超时）时分配；尚未登记的位置跳过
-        listOfNotNull(evalsha, eval).forEach(::abort)
+        val toAbort: List<RedisCommand<*, *, *>>
+        val cancelled = synchronized(lock) {
+            super.cancel(mayInterruptIfRunning).also {
+                toAbort = if (isCancelled) listOfNotNull(evalsha, eval) else emptyList()
+            }
+        }
+        toAbort.forEach(::abort)
         return cancelled
     }
 

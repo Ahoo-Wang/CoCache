@@ -132,7 +132,11 @@ class RedisBackend private constructor(
             connections.close()
             shutdownOwned()
         }) { RedisInvalidationChannel.create(connections, options) }
-        commandHeartbeat = CommandConnectionHeartbeat(connections, options.heartbeat, options.commandHeartbeatFailures)
+        commandHeartbeat = closeOnFailure({
+            invalidationChannel.close()
+            connections.close()
+            shutdownOwned()
+        }) { CommandConnectionHeartbeat(connections, options.heartbeat, options.commandHeartbeatFailures) }
     }
 
     /**
@@ -520,9 +524,14 @@ class RedisBackend private constructor(
         @JvmStatic
         @JvmOverloads
         fun standalone(uri: RedisURI, options: RedisBackendOptions = RedisBackendOptions()): RedisBackend {
+            val named = uri.named(options.clientName)
+            val clientOptions = ClientOptions.builder().ownedDefaults(options).build()
             val owned = if (options.clientResources == null) DefaultClientResources.create() else null
-            val client = RedisClient.create(options.clientResources ?: owned, uri.named(options.clientName))
-            client.options = ClientOptions.builder().ownedDefaults(options).build()
+            val client = closeOnFailure({ owned?.shutdown() }) {
+                RedisClient.create(options.clientResources ?: owned, named).apply {
+                    this.options = clientOptions
+                }
+            }
             return RedisBackend(client, true, owned, options)
         }
 
@@ -532,18 +541,18 @@ class RedisBackend private constructor(
         @JvmStatic
         @JvmOverloads
         fun cluster(uris: List<RedisURI>, options: RedisBackendOptions = RedisBackendOptions()): RedisBackend {
+            val named = uris.map { it.named(options.clientName) }
+            val clientOptions = ClusterClientOptions.builder().ownedDefaults(options)
+                .topologyRefreshOptions(
+                    ClusterTopologyRefreshOptions.builder().enableAllAdaptiveRefreshTriggers().build()
+                )
+                .build()
             val owned = if (options.clientResources == null) DefaultClientResources.create() else null
-            val client = RedisClusterClient.create(
-                options.clientResources ?: owned,
-                uris.map { it.named(options.clientName) }
-            )
-            client.setOptions(
-                ClusterClientOptions.builder().ownedDefaults(options)
-                    .topologyRefreshOptions(
-                        ClusterTopologyRefreshOptions.builder().enableAllAdaptiveRefreshTriggers().build()
-                    )
-                    .build()
-            )
+            val client = closeOnFailure({ owned?.shutdown() }) {
+                RedisClusterClient.create(options.clientResources ?: owned, named).apply {
+                    setOptions(clientOptions)
+                }
+            }
             return RedisBackend(client, true, owned, options)
         }
 

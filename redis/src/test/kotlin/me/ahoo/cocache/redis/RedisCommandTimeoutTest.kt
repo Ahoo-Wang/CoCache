@@ -62,6 +62,7 @@ import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -423,6 +424,79 @@ class RedisCommandTimeoutTest {
             val third = queuedFallback()
             late.cancel(false)
             third.isDone.assert().isTrue()
+        }
+    }
+
+    /**
+     * 缺陷复现（I-12）：调用已经超时取消之后，I/O 线程上迟到的 `NOSCRIPT` 回调不得再发出回退的 `EVAL`；已正常完成的调用再取消返回 `false`。
+     */
+    @Test
+    fun noScriptAfterCancellationNeverDispatchesEval() {
+        val innerCommands = CopyOnWriteArrayList<RedisCommand<ByteArray, ByteArray, *>>()
+        val commands = mockk<StatefulRedisConnection<ByteArray, ByteArray>>(relaxed = true)
+        every { commands.dispatch(any<RedisCommand<ByteArray, ByteArray, Any>>()) } answers {
+            val command = firstArg<RedisCommand<ByteArray, ByteArray, Any>>()
+            innerCommands.add(command)
+            mockk<RedisCommand<ByteArray, ByteArray, Any>>(relaxed = true)
+        }
+        val client = mockk<RedisClient>()
+        every { client.connect(ByteArrayCodec.INSTANCE) } returns commands
+        every { client.connectPubSub(ByteArrayCodec.INSTANCE) } returns mockk(relaxed = true)
+        every { client.resources } returns mockk(relaxed = true)
+        val keys = listOf("k".toByteArray())
+        RedisConnections(client, Duration.ofSeconds(1)).use { connections ->
+            val cancelled = connections.evalAsync<List<Any?>>(RedisScripts.PUT, keys, emptyList())
+            cancelled.cancel(false).assert().isTrue()
+            innerCommands.single().completeExceptionally(RedisNoScriptException("NOSCRIPT No matching script."))
+            innerCommands.map { it.type }.assert().containsExactly(CommandType.EVALSHA)
+
+            val finished = connections.evalAsync<List<Any?>>(RedisScripts.READ, keys, emptyList())
+            finished.complete(listOf(0L, 0L))
+            finished.cancel(false).assert().isFalse()
+        }
+    }
+
+    /**
+     * 缺陷复现（I-12）：并发取消与 `NOSCRIPT` 回退的 `EVAL` 发出互斥：`cancel` 等待 `dispatch` 登记完成并中止该 `EVAL` 后才返回。
+     */
+    @Test
+    fun concurrentCancelDuringNoScriptEvalDispatchAbortsEvalBeforeReturning() {
+        val dispatched = CopyOnWriteArrayList<RedisCommand<ByteArray, ByteArray, *>>()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val commands = mockk<StatefulRedisConnection<ByteArray, ByteArray>>(relaxed = true)
+        every { commands.dispatch(any<RedisCommand<ByteArray, ByteArray, Any>>()) } answers {
+            val command = firstArg<RedisCommand<ByteArray, ByteArray, Any>>()
+            if (command.type == CommandType.EVAL) {
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS).assert().isTrue()
+            }
+            dispatched.add(command)
+            command
+        }
+        val client = mockk<RedisClient>()
+        every { client.connect(ByteArrayCodec.INSTANCE) } returns commands
+        every { client.connectPubSub(ByteArrayCodec.INSTANCE) } returns mockk(relaxed = true)
+        every { client.resources } returns mockk(relaxed = true)
+        val keys = listOf("k".toByteArray())
+        RedisConnections(client, Duration.ofSeconds(1)).use { connections ->
+            val racing = connections.evalAsync<List<Any?>>(RedisScripts.PUT, keys, emptyList())
+            val evalThread = fork("noscr-eval") {
+                dispatched[0].completeExceptionally(RedisNoScriptException("NOSCRIPT No matching script."))
+            }
+            entered.await(5, TimeUnit.SECONDS).assert().isTrue()
+            val cancelDone = CountDownLatch(1)
+            val cancelThread = fork("noscr-cancel") {
+                racing.cancel(false).assert().isTrue()
+                cancelDone.countDown()
+            }
+            cancelDone.await(50, TimeUnit.MILLISECONDS).assert().isFalse()
+            release.countDown()
+            cancelDone.await(5, TimeUnit.SECONDS).assert().isTrue()
+            evalThread.join()
+            cancelThread.join()
+            dispatched.map { it.type }.assert().containsExactly(CommandType.EVALSHA, CommandType.EVAL)
+            dispatched[1].isDone.assert().isTrue()
         }
     }
 
