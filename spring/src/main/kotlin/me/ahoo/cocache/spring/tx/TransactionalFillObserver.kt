@@ -88,10 +88,20 @@ class TransactionalFillObserver(
         if (!mode.invalidateFillsOnRollback && mode.fillInTransaction == FillInTransaction.ALLOW) {
             return null
         }
-        return Scope(TransactionalOperations.current(), cacheName, mode)
+        val operations = TransactionalOperations.current()
+        if (!operations.isOpen) {
+            return null
+        }
+        return Scope(operations, cacheName, mode)
     }
 
-    override fun enter(): FillScope? = if (inWriteTransaction()) Scope(TransactionalOperations.current()) else null
+    override fun enter(): FillScope? {
+        if (!inWriteTransaction()) {
+            return null
+        }
+        val operations = TransactionalOperations.current()
+        return if (operations.isOpen) Scope(operations) else null
+    }
 
     /**
      * 先取机制 1：两个值来自取值之间改变的两组配置时，机制 1 取自较早的一组。
@@ -127,7 +137,7 @@ class TransactionalFillObserver(
             this@TransactionalFillObserver.modeOf(key.cacheName)
         }
 
-        override fun isPrivate(key: FillKey): Boolean = when (modeOf(key).fillInTransaction) {
+        override fun isPrivate(key: FillKey): Boolean = operations.isOpen && when (modeOf(key).fillInTransaction) {
             FillInTransaction.REGISTERED_KEYS -> operations.isGated(key)
             FillInTransaction.PRIVATE -> true
             FillInTransaction.ALLOW -> false

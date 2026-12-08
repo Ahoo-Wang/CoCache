@@ -158,7 +158,7 @@ class StoreEvictionCheck internal constructor(
         val backend = redisBackend() ?: return
         checkedOnCreation += spec.name
         try {
-            enforce(evaluateCreation(backend, spec.name, spec.policy.ttl, STARTUP_ATTEMPTS))
+            enforce(evaluateCreation(backend, spec.name, spec.policy.ttl, STARTUP_ATTEMPTS, stopping = true))
         } catch (e: IllegalStateException) {
             // 创建随之失败，不会有创建监听来取走它
             checkedOnCreation -= spec.name
@@ -175,7 +175,13 @@ class StoreEvictionCheck internal constructor(
             return
         }
         val backend = redisBackend() ?: return
-        val risk = evaluateCreation(backend, admin.name, runtime.policy(admin.name)?.ttl, 1) as? StoreEvictionRisk.Risk ?: return
+        val risk = evaluateCreation(
+            backend,
+            admin.name,
+            runtime.policy(admin.name)?.ttl,
+            1,
+            stopping = false
+        ) as? StoreEvictionRisk.Risk ?: return
         log.warn(
             "${messageOf(risk)} The cache was not created through the starter's CoCacheFactory (but directly through " +
                 "CacheRuntime.create or a library's own CoCacheFactory), so this can't stop it."
@@ -255,16 +261,23 @@ class StoreEvictionCheck internal constructor(
 
     /**
      * 创建一个权威缓存时：返回这一个缓存的结论（决定失败或告警）；快照按已创建的全部权威缓存加上它重算，用同一次读到的策略。
+     * [stopping] 为 `true`（创建前检查）且这一个缓存致命时，创建随之失败，不把这个尚未存在的缓存写入快照。
      */
     private fun evaluateCreation(
         backend: RedisBackend,
         name: String,
         ttl: Duration?,
         attempts: Int,
+        stopping: Boolean,
     ): StoreEvictionRisk.Verdict {
         val read by lazy(LazyThreadSafetyMode.NONE) { read(backend, attempts) }
         val single = StoreEvictionRisk.assess(mapOf(name to ttl), riskMode, assumedPolicy) { read }
-        val all = StoreEvictionRisk.authoritativeStores(runtime) + (name to ttl)
+        val existing = StoreEvictionRisk.authoritativeStores(runtime)
+        val all = if (stopping && single is StoreEvictionRisk.Risk && single.fatal) {
+            existing
+        } else {
+            existing + (name to ttl)
+        }
         assessed = all
         record(StoreEvictionRisk.assess(all, riskMode, assumedPolicy) { read })
         return single
@@ -291,7 +304,9 @@ class StoreEvictionCheck internal constructor(
             Thread(runnable, "cocache-store-eviction-check").apply { isDaemon = true }
         }
         scheduler = executor
-        executor.scheduleWithFixedDelay(::recheck, interval.toMillis(), interval.toMillis(), TimeUnit.MILLISECONDS)
+        // 亚毫秒间隔（如 500us）经 toMillis 截断为 0，scheduleWithFixedDelay 要求正的间隔，钳到至少 1 毫秒
+        val delayMillis = interval.toMillis().coerceAtLeast(1L)
+        executor.scheduleWithFixedDelay(::recheck, delayMillis, delayMillis, TimeUnit.MILLISECONDS)
     }
 
     /**

@@ -300,9 +300,13 @@ internal class PolicyLayering(
             val configured = section?.layer?.keyPrefix
             if (configured != null) {
                 val key = "${section.path}.key-prefix"
-                require(!locks.isLocked(LayoutField.KEY_PREFIX) || LayoutField.KEY_PREFIX in unlocked) {
-                    "Cache[$name] - $key: the key prefix is locked by ${locks.by}; list key-prefix in " +
-                        "${section.path}.unlock to override it."
+                if (locks.isLocked(LayoutField.KEY_PREFIX)) {
+                    require(LayoutField.KEY_PREFIX in unlocked) {
+                        "Cache[$name] - $key: the key prefix is locked by ${locks.by}; list key-prefix in " +
+                            "${section.path}.unlock to override it."
+                    }
+                    // 破窗开关告警：key-prefix 不在 PolicyReport.entries 中，CacheRuntime 不会为它记录 UNLOCKED 告警
+                    log.warn("Cache[$name] - key-prefix=$configured (unlocked: was locked by ${locks.by}).")
                 }
                 adapter.setKeyPrefix(builder, configured)
                 return

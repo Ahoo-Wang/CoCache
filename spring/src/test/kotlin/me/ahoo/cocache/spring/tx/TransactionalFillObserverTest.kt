@@ -715,6 +715,77 @@ class TransactionalFillObserverTest {
     }
 
     /**
+     * 缺陷复现：本事务已经完成（其它同步的 `afterCommit` 中，Spring 的事务同步仍处于激活状态）时，回源读到的是已提交的数据：
+     * 无论 `REGISTERED_KEYS`（读本事务刚登记失效的 key）还是 `PRIVATE`，以及执行提交操作期间（`Phase.COMPLETING`），
+     * 都不再门控为私有回源；`enter` 返回 `null`，已捕获的 `Scope.isPrivate` 在事务结束后也返回 `false`。
+     */
+    @Test
+    fun postCommitReadsInAfterCommitAndCompletingAreNotGated() {
+        // 1. REGISTERED_KEYS：在后续 afterCommit 中读本事务登记失效过的 key
+        val observer = TransactionalFillObserver()
+        val users = users(observer)
+        var enterAfterCommitNamed: Any? = "unset"
+        var enterAfterCommitDefault: Any? = "unset"
+        lateinit var capturedScope: me.ahoo.cocache.core.FillScope
+        var privateWhileOpen = false
+        tx.executeWithoutResult {
+            manager.write("16", "committed-16")
+            invalidator.invalidate(users, "16")
+            capturedScope = requireNotNull(observer.enter("user"))
+            privateWhileOpen = capturedScope.isPrivate(requireNotNull(FillKey.of(users, "16")))
+            TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
+                override fun afterCommit() {
+                    enterAfterCommitNamed = observer.enter("user")
+                    enterAfterCommitDefault = observer.enter()
+                    users["16"].assert().isEqualTo("committed-16")
+                }
+            })
+        }
+        privateWhileOpen.assert().isTrue()
+        capturedScope.isPrivate(requireNotNull(FillKey.of(users, "16"))).assert().isFalse()
+        enterAfterCommitNamed.assert().isNull()
+        enterAfterCommitDefault.assert().isNull()
+        users.gated().assert().isEqualTo(0L)
+        users.inspect("16").remote.state.assert().isEqualTo(KeyInspection.RemoteState.VALUE)
+
+        // 2. COMPLETING：在提交操作（推迟写入）执行期间读已登记失效的 key 也不门控
+        tx.executeWithoutResult {
+            manager.write("17", "committed-17")
+            invalidator.invalidate(users, "17")
+            TransactionalOperations.current().afterCommit(users, "other") {
+                observer.enter("user").assert().isNull()
+                users["17"].assert().isEqualTo("committed-17")
+            }
+        }
+        users.gated().assert().isEqualTo(0L)
+        users.inspect("17").remote.state.assert().isEqualTo(KeyInspection.RemoteState.VALUE)
+
+        // 3. PRIVATE：在后续 afterCommit 中读任意 key 也不门控
+        val privateObserver = TransactionalFillObserver(
+            invalidateFillsOnRollback = true,
+            fillInTransaction = FillInTransaction.PRIVATE
+        )
+        val privateUsers = runtime(privateObserver).create(
+            cacheSpec<String, String>("private-users") {
+                codec = StringCodec
+                loader = CacheLoader { key -> manager.read(key) }
+            }
+        )
+        tx.executeWithoutResult {
+            manager.write("18", "committed-18")
+            invalidator.invalidate(privateUsers, "18")
+            TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
+                override fun afterCommit() {
+                    privateObserver.enter("private-users").assert().isNull()
+                    privateUsers["18"].assert().isEqualTo("committed-18")
+                }
+            })
+        }
+        privateUsers.gated().assert().isEqualTo(0L)
+        privateUsers.inspect("18").remote.state.assert().isEqualTo(KeyInspection.RemoteState.VALUE)
+    }
+
+    /**
      * S24：经引擎推迟的写入被经接口代理登记的同一 key 的失效取代。
      */
     @Test
