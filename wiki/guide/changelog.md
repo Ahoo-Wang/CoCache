@@ -5,7 +5,46 @@ description: Release history and notable changes for CoCache.
 
 # Changelog
 
-## v8.2.0 (Current) {#v8-2-0}
+## v8.2.1 (Current) {#v8-2-1}
+
+**Module Group:** `me.ahoo.cocache` · Patch release with 23 bug fixes across core, Redis and Spring integration (#1040–#1043), plus dependency updates. No API, wire format or channel changes, so 8.2.1 instances can share Redis with 8.2.0, 8.1.x and 8.0.x instances and be upgraded one at a time.
+
+### Fix: core engine concurrency, fencing, read-only and tombstone refresh {#v8-2-1-core-engine}
+
+- **`CacheRuntime.close()` vs async dispatch**: `AsyncContext.runAsync` now checks cancellation (`ensureActive()`) before starting work, preventing async or suspending writes and lease acquisitions from starting after `close()` returns.
+- **`SingleFlight` batch failure and reentrancy isolation**: batch reads now publish succeeded keys to coalesced followers while failing only the keys that failed (still throwing the first failure to the batch caller). Reentrancy is pre-checked across all keys before registering calls, and mid-registration cancellations wake followers to retry instead of failing them with another key's error.
+- **`InvalidationRetrier` shutdown race**: coordinated task registration, shutdown draining, and cancellation ownership so concurrent `close()` and retry execution or rejection can no longer invoke `onGiveUp` twice, drive `pending` negative, or drop retries silently.
+- **`VersionedCache` tombstone refresh-ahead**: tombstones (`Versioned(null, v)`) no longer schedule `refreshAt`, trigger refresh-ahead, or increment `refreshSkipped`.
+- **Read-only checks and premature TTL/clamp recording**: write methods now enforce `requireWritable()` before empty-input short-circuits, key validation, encoding, and TTL evaluation, and defer `ttlOf`, `perCall`, and `recordEntryTtl` until writability, non-empty input, key validation, and encoding succeed.
+- **Batch read pending-invalidation keys under L1 faults**: when `readAllRemote` fails under `readFailure = THROW` or on an externally sourced cache, only remote-read keys are marked unanswered while pending-invalidation keys still bypass L1 cleanly.
+- **Batch reclaim interrupt handling**: `reclaimAll` now aborts immediately on `InterruptedException` and post-close async faults without issuing further `RECLAIM` or `RELEASE` calls.
+- **`VersionedStore.getVersioned` under `unknownRead = ABSENT`**: aligned `getVersioned` with the contract that `UnknownReadMode` does not apply to versioned reads. (#1040)
+
+### Fix: policy, interface proxies and retry backoff {#v8-2-1-core-policy-proxy}
+
+- **`CachePolicy.Builder.tombstoneTtl(Ttl.FOREVER)`**: `Ttl.FOREVER` is now persisted with no L1 expiry instead of falling back to `valueTtl()`, while keeping validation and reporting consistent.
+- **Checked exceptions on `suspend` default proxy methods**: `DefaultMethods.invoke` and `ViewHandler.forward` now resume the trailing `Continuation` with the original exception instead of letting the JDK proxy wrap checked exceptions in `UndeclaredThrowableException`.
+- **Wildcard `Continuation<*>` validation**: interface proxy validation now rejects upper-bounded and unbounded wildcard `Continuation` return types cleanly with `IllegalStateException`.
+- **`RetryPolicy` backoff overflow**: exponential backoff calculation now avoids bit-shift overflow when clamping to the configured cap. (#1041)
+
+### Fix: Redis protocol, sharded Pub/Sub, timeout cancellation and eviction check {#v8-2-1-redis}
+
+- **`RECLAIM` on absent keys**: the `RECLAIM` Lua script now returns `0` immediately when the key does not exist (`kind == 'none'`), preventing an absent key from matching an empty-scalar fingerprint and acquiring a lease.
+- **`ShardedInvalidationChannel.ping()` self-suppression**: guarded suppressed-exception recording when multiple shards share a single timeout exception instance so failing shards are still disconnected cleanly instead of throwing `IllegalArgumentException`.
+- **`NOSCRIPT` fallback vs timeout cancellation**: coordinated `NOSCRIPT` fallback dispatch with command cancellation so a timed-out script never dispatches an uncancelled `EVAL` / `EVAL_RO` fallback.
+- **Stale node markers on sharded resubscription**: cleared stale-node entries when resubscription is acknowledged so subsequent real slot-migration `sunsubscribed` notifications are not ignored.
+- **Cluster `maxmemory-policy` check with zero upstreams**: `maxmemoryPolicies()` now fails and `StoreEvictionRisk.assess()` treats an empty policy map as unreadable so the check fails closed or falls back to `assume-maxmemory-policy`.
+- **`RedisBackend` initialization cleanup and sub-millisecond `heartbeat`**: owned client resources, channels, connections, and heartbeats are now closed if backend initialization fails, and positive sub-millisecond `heartbeat` intervals are clamped to at least 1 ms so scheduling does not throw `IllegalArgumentException`. (#1042)
+
+### Fix: Spring transaction integration, eviction check and configuration layering {#v8-2-1-spring}
+
+- **`StoreEvictionCheck.evaluateCreation` verdict poisoning**: rejected post-startup store creations no longer mutate `assessed` or `verdict` before throwing, so `/actuator/health/cocache` does not permanently report a rejected cache.
+- **`TransactionalFillObserver` post-commit fill gating**: post-commit reads in subsequent `afterCommit` callbacks or completion compensation are no longer gated as private in-transaction loads once the transaction leaves `OPEN`.
+- **`CoCacheSpringCache.evictIfPresent` duplicate invalidation**: handled `OPEN`, `COMPLETING`, and `COMPLETED` phases separately so `evictIfPresent` no longer runs duplicate L1 invalidations or duplicate error-handler callbacks.
+- **Break-glass `WARN` for unlocked `key-prefix`**: unlocking a library-locked `key-prefix` in `cocache.caches.[name].unlock` now logs a `WARN` as documented.
+- **Sub-millisecond `store-eviction-check-interval`**: positive sub-millisecond intervals are clamped to at least 1 ms before scheduling so startup does not fail with `IllegalArgumentException`. (#1043)
+
+## v8.2.0 {#v8-2-0}
 
 **Module Group:** `me.ahoo.cocache` · Minor release: a startup eviction check that survives one slow answer, seven fixes found by review, a build against Spring Boot 4.2.0, and a fix that Redis Cluster users on Spring Boot 4.2 need. It adds one public method (`RedisBackend.readMaxmemoryPolicies()`) and removes nothing; the wire format and channels are unchanged, so 8.2.0 instances can share Redis with 8.1.x and 8.0.x instances and be upgraded one at a time. Two fixes change behaviour you may notice: content that decodes to `null` now fails a read without a source instead of reading as absent ([details](#v8-2-0-null-decode)), and an unlocked refresh window is now kept when a per-cache entry removes the conflict that `defaults` caused ([details](#v8-2-0-per-cache-window-repair)).
 
