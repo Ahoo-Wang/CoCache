@@ -503,6 +503,73 @@ class TransactionAwareSpringCacheTest {
     }
 
     /**
+     * 缺陷复现：提交操作执行期间（`Phase.COMPLETING`）补偿调用 `evictIfPresent` 只向 L1 失效一次（不再重复失效），
+     * 并取代同一事务中尚未执行的同 key 推迟写入。
+     */
+    @Test
+    fun evictIfPresentDuringCommitSupersedesDeferredPutAndInvalidatesOnce() {
+        val strict = strictCache()
+        val decorated = decorate("strict") { it.evictIfPresent("pending") }
+        var pendingInvalidations = 0
+        backend.beforeInvalidate = { keys ->
+            if (keys.any { it.endsWith(":trigger") }) throw IllegalStateException("trigger invalidation failed")
+            if (keys.any { it.endsWith(":pending") }) pendingInvalidations++
+        }
+        tx.executeWithoutResult {
+            decorated.put("pending", "earlier-value")
+            decorated.evict("trigger")
+        }
+        handled.assert().isEqualTo(1)
+        pendingInvalidations.assert().isEqualTo(1)
+        strict["pending"].assert().isNull()
+    }
+
+    /**
+     * 缺陷复现：本事务完成之后（后续同步的 `afterCommit` 中，`Phase.COMPLETED`）调用 `evictIfPresent` 只失效一次；
+     * 失效失败时异常直接抛给调用方一次，不再先交给事务的 `CacheErrorHandler` 再抛出第二次。
+     */
+    @Test
+    fun evictIfPresentAfterCommitInvalidatesOnceAndPropagatesFailureOnce() {
+        val strict = strictCache()
+        val decorated = decorate("strict") { }
+        var lateInvalidations = 0
+        backend.beforeInvalidate = { keys ->
+            if (keys.any { it.endsWith(":late") }) lateInvalidations++
+        }
+        tx.executeWithoutResult {
+            decorated.put("late", "committed-value")
+            TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
+                override fun afterCommit() {
+                    decorated.evictIfPresent("late")
+                }
+            })
+        }
+        lateInvalidations.assert().isEqualTo(1)
+        handled.assert().isEqualTo(0)
+        strict["late"].assert().isNull()
+
+        var failingInvalidations = 0
+        var caught: Throwable? = null
+        backend.beforeInvalidate = { keys ->
+            if (keys.any { it.endsWith(":boom") }) {
+                failingInvalidations++
+                throw IllegalStateException("boom invalidation failed")
+            }
+        }
+        tx.executeWithoutResult {
+            decorated.put("other", "v")
+            TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
+                override fun afterCommit() {
+                    caught = runCatching { decorated.evictIfPresent("boom") }.exceptionOrNull()
+                }
+            })
+        }
+        failingInvalidations.assert().isEqualTo(1)
+        handled.assert().isEqualTo(0)
+        caught.assert().isNotNull()
+    }
+
+    /**
      * 缺陷复现（#878）：第一次登记发生在另一个同步的 `afterCommit` 中，提交操作在 `afterCompletion` 中执行，此时 Spring 已经清除同步。
      * 处理器的补偿（经装饰器的失效与写入、经 [TransactionalInvalidator] 的失效）同样取代更早登记的写入。
      */

@@ -647,4 +647,81 @@ class StoreEvictionCheckTest {
             scheduled.destroy()
         }
     }
+
+    /**
+     * 缺陷复现：启动之后经 starter 工厂创建的权威缓存在创建前检查失败（致命）时，缓存从未创建，健康快照（[StoreEvictionCheck.verdict]、
+     * [StoreEvictionCheck.current]）不应留下这个被拒绝、不存在的缓存。
+     */
+    @Test
+    fun aRejectedPostStartupCreationDoesNotPoisonTheHealthVerdict() {
+        // 已有安全缓存时，被拒绝的有限寿命缓存不污染健康快照
+        runner.withUserConfiguration(EvictingConfig::class.java)
+            .withPropertyValues("cocache.redis.store-eviction-check=fail")
+            .run { context ->
+                assertThat(context).hasNotFailed()
+                val backend = context.getBean(CoherenceBackend::class.java) as EvictingBackend
+                val factory = context.getBean(me.ahoo.cocache.core.CoCacheFactory::class.java)
+                val runtime = context.getBean(CacheRuntime::class.java)
+                val check = context.getBean(StoreEvictionCheck::class.java)
+                backend.policies = mapOf("redis" to "volatile-lru")
+                factory.create(storeSpec<String, String>("safe") { codec = StringCodec })
+                check.verdict.assert().isEqualTo(StoreEvictionRisk.Safe(mapOf("redis" to "volatile-lru")))
+
+                failure { factory.create(expiringStore("rejected")) }.assert()
+                    .isInstanceOf(IllegalStateException::class.java)
+                    .hasMessageContaining("[rejected]")
+                runtime.cacheNames.assert().doesNotContain("rejected")
+                check.verdict.assert().isEqualTo(StoreEvictionRisk.Safe(mapOf("redis" to "volatile-lru")))
+                check.current().assert().isEqualTo(StoreEvictionRisk.Safe(mapOf("redis" to "volatile-lru")))
+            }
+
+        // 尚无任何权威缓存时，`allkeys-*` 拒绝创建后快照仍为 NotApplicable
+        runner.withUserConfiguration(EvictingConfig::class.java).run { context ->
+            assertThat(context).hasNotFailed()
+            val backend = context.getBean(CoherenceBackend::class.java) as EvictingBackend
+            val factory = context.getBean(me.ahoo.cocache.core.CoCacheFactory::class.java)
+            val runtime = context.getBean(CacheRuntime::class.java)
+            val check = context.getBean(StoreEvictionCheck::class.java)
+            backend.policies = mapOf("redis" to "allkeys-lru")
+            failure { factory.create(storeSpec<String, String>("rejected") { codec = StringCodec }) }.assert()
+                .isInstanceOf(IllegalStateException::class.java)
+                .hasMessageContaining("[rejected]")
+            runtime.cacheNames.assert().doesNotContain("rejected")
+            check.verdict.assert().isEqualTo(StoreEvictionRisk.NotApplicable)
+            check.current().assert().isEqualTo(StoreEvictionRisk.NotApplicable)
+        }
+    }
+
+    /**
+     * 缺陷复现：亚毫秒周期重读间隔（如 `500us`，经 `ConfigValues.positiveDuration` 合法）经 `toMillis()` 截断为 0 曾在
+     * `scheduleWithFixedDelay` 抛出 `IllegalArgumentException`；现在钳到至少 1 毫秒并正常调度。
+     */
+    @Test
+    fun aSubMillisecondRecheckIntervalClampsToOneMillisecond() {
+        val backend = EvictingBackend().apply { policies = mapOf("redis" to "allkeys-lru") }
+        CacheRuntime.builder().backend(backend).build().use { runtime ->
+            runtime.create(storeSpec<String, String>("index") { codec = StringCodec })
+            val scheduled = StoreEvictionCheck(
+                runtime,
+                CoCacheProperties.EvictionCheck.WARN,
+                null,
+                Duration.ofNanos(500_000)
+            ) {
+                emptyMap()
+            }
+            scheduled.afterSingletonsInstantiated()
+            try {
+                me.ahoo.cocache.test.Concurrency.awaitCondition("rechecked") {
+                    scheduled.verdict is StoreEvictionRisk.Risk
+                }
+            } finally {
+                scheduled.destroy()
+            }
+        }
+        runner.withUserConfiguration(EvictingConfig::class.java)
+            .withPropertyValues("cocache.redis.store-eviction-check-interval=500us")
+            .run { context ->
+                assertThat(context).hasNotFailed()
+            }
+    }
 }

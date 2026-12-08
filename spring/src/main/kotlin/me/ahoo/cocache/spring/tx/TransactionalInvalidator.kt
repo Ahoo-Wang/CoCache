@@ -76,6 +76,6 @@ class TransactionalInvalidator {
         key: K,
         onFailure: InvalidationFailureHandler? = null,
     ) {
-        TransactionalOperations.active()?.invalidate(cache, listOf(key), onFailure)
+        TransactionalOperations.active()?.invalidateAfterTransaction(cache, key, onFailure)
     }
 }
