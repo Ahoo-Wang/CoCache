@@ -94,6 +94,13 @@ class CacheMethodsTest {
         fun get(key: String, continuation: Continuation<@JvmSuppressWildcards String?>): Any?
     }
 
+    /**
+     * 无下界通配符 `Continuation<*>`（JVM 上为 `Continuation<?>`）：无法安全接收结果，应被拒绝而非 `ArrayIndexOutOfBoundsException`。
+     */
+    interface StarContinuationStore : SuspendingStore<String, String> {
+        fun get(key: String, continuation: Continuation<*>): Any?
+    }
+
     interface SortedSuspendingSetStore : SuspendingSetStore<String, String> {
         override suspend fun get(key: String): SortedSet<String>
     }
@@ -132,6 +139,9 @@ class CacheMethodsTest {
     fun theResultOfASuspendingMethodMustNotBeNarrowed() {
         rejects(SortedSuspendingStore::class.java, SuspendingStore::class.java, "getAll(Collection, Continuation)")
         rejects(SortedSuspendingSetStore::class.java, SuspendingSetStore::class.java, "get(String, Continuation)")
+        rejects(StarContinuationStore::class.java, SuspendingStore::class.java, "get(String, Continuation)")
+        val starGet = StarContinuationStore::class.java.getMethod("get", String::class.java, Continuation::class.java)
+        CacheMethods.counterpartOf(starGet, SuspendingStore::class.java).assert().isNull()
     }
 
     @Test

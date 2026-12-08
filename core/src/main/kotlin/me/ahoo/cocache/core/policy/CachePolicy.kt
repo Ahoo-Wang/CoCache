@@ -99,9 +99,13 @@ class CachePolicy internal constructor(
     }
 
     /**
-     * 墓碑与 `E` 的寿命：[tombstoneTtl]，未设置时同 [valueTtl]；`null` 表示永不过期。
+     * 墓碑与 `E` 的寿命：[tombstoneTtl]，未设置时同 [valueTtl]；显式写出的“永不过期”（[MAX_DURATION]）与 `null` 均表示永不过期。
      */
-    fun tombstoneTtl(): Duration? = tombstoneTtl ?: valueTtl()
+    fun tombstoneTtl(): Duration? = when {
+        tombstoneTtl == null -> valueTtl()
+        tombstoneTtl >= MAX_DURATION -> null
+        else -> tombstoneTtl
+    }
 
     /**
      * 实际生效的抖动幅度：不超过寿命的一半，否则短寿命的值会大量以 1 毫秒寿命写入。
@@ -284,7 +288,7 @@ class CachePolicy internal constructor(
         /**
          * 类型化的墓碑寿命（Java：`tombstoneTtl(Ttl.FOREVER)`）。
          */
-        fun tombstoneTtl(tombstoneTtl: Ttl) = apply { this.tombstoneTtl = tombstoneTtl.toDuration() }
+        fun tombstoneTtl(tombstoneTtl: Ttl) = apply { this.tombstoneTtl = tombstoneTtl.toDuration() ?: MAX_DURATION }
         fun ttlCeiling(ttlCeiling: Duration?) = apply { this.ttlCeiling = ttlCeiling }
 
         fun build(): CachePolicy = CachePolicy(

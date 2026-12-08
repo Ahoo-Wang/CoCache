@@ -40,8 +40,10 @@ data class RetryPolicy @JvmOverloads constructor(
 
     internal fun backoff(attempt: Int): Duration {
         val shift = (attempt - 1).coerceIn(0, MAX_SHIFT)
-        val millis = initialBackoff.toMillis() shl shift
-        return Duration.ofMillis(millis.coerceAtMost(maxBackoff.toMillis()))
+        val initial = initialBackoff.toMillis()
+        val cap = maxBackoff.toMillis()
+        val millis = if (initial > (cap ushr shift)) cap else initial shl shift
+        return Duration.ofMillis(millis)
     }
 
     private companion object {

@@ -18,6 +18,8 @@ import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Method
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 
 /**
  * 代理接口的 default 方法怎样执行，创建代理之前为每个 default 方法确定（`CacheProxies`、`JoinCacheProxies` 共用）。
@@ -32,11 +34,20 @@ import java.lang.reflect.Method
  */
 internal class DefaultMethods private constructor(private val handles: Map<Method, MethodHandle>) {
     /**
-     * 以 [arguments] 在 [proxy] 上执行 default 方法 [method]。
+     * 以 [arguments] 在 [proxy] 上执行 default 方法 [method]。挂起 default 方法在挂起之前同步抛出的受检异常
+     * 经 [rethrowOrResume] 交给调用方的 `Continuation`，避免被 JDK 代理包装为 `UndeclaredThrowableException`（I-14）。
      */
-    fun invoke(proxy: Any, method: Method, arguments: Array<out Any?>): Any? {
-        val handle = handles[method] ?: return InvocationHandler.invokeDefault(proxy, method, *arguments)
-        return handle.invokeExact(proxy, arguments)
+    @Suppress("TooGenericExceptionCaught")
+    fun invoke(proxy: Any, method: Method, arguments: Array<out Any?>): Any? = try {
+        val handle = handles[method]
+        if (handle != null) {
+            handle.invokeExact(proxy, arguments)
+        } else {
+            InvocationHandler.invokeDefault(proxy, method, *arguments)
+        }
+    } catch (e: Throwable) {
+        val last = if (arguments.isEmpty()) null else arguments[arguments.size - 1]
+        rethrowOrResume(e, method, last)
     }
 
     companion object {
@@ -78,4 +89,27 @@ internal class DefaultMethods private constructor(private val handles: Map<Metho
                 .asType(SPREAD_TYPE)
         }
     }
+}
+
+/**
+ * 原样抛出代理转发的异常（I-14）。挂起方法在挂起之前抛出的受检异常不能直接从 `InvocationHandler.invoke` 抛出
+ * （接口方法没有声明它，JDK 会把它包装为 `UndeclaredThrowableException`）：改经调用方的 `Continuation`（最后一个参数 [last]）
+ * 交还并报告挂起，调用方收到的仍是原始异常。
+ *
+ * 检查返回类型为 `Any`、最后一个参数类型为 `Continuation` 且实参确实是 `Continuation`：避免把普通带 `Continuation` 参数的
+ * 非挂起方法（或传入 `null`）误判为挂起方法。
+ */
+internal fun rethrowOrResume(error: Throwable, method: Method, last: Any?): Any {
+    if (error is RuntimeException || error is Error) {
+        throw error
+    }
+    if (method.returnType == Any::class.java &&
+        method.parameterTypes.lastOrNull() == Continuation::class.java &&
+        last is Continuation<*>
+    ) {
+        @Suppress("UNCHECKED_CAST")
+        (last as Continuation<Any?>).resumeWith(Result.failure(error))
+        return COROUTINE_SUSPENDED
+    }
+    throw error
 }

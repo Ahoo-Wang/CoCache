@@ -13,6 +13,7 @@
 
 package me.ahoo.cocache.core.proxy
 
+import kotlinx.coroutines.runBlocking
 import me.ahoo.cocache.api.Cache
 import me.ahoo.cocache.api.CacheLoader
 import me.ahoo.cocache.api.ConditionalDelete
@@ -38,6 +39,7 @@ import me.ahoo.cocache.core.versionedStoreSpec
 import me.ahoo.test.asserts.assert
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
+import java.io.IOException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.time.Duration
@@ -46,6 +48,10 @@ import java.util.concurrent.CopyOnWriteArrayList
 class CacheProxiesTest {
     interface UserCache : Cache<String, String> {
         fun greet(key: String): String = "hello ${get(key)}"
+
+        suspend fun failSuspendChecked(error: Throwable): String {
+            throw error
+        }
 
         override fun get(key: String): String?
     }
@@ -192,6 +198,8 @@ class CacheProxiesTest {
         val cache = CacheProxies.create(UserCache::class.java, failing)
         runCatching { cache["k"] }.exceptionOrNull().assert().isSameAs(failure)
         runCatching { cache.greet("k") }.exceptionOrNull().assert().isSameAs(failure)
+        val checked = IOException("sync-suspend-default")
+        runCatching { runBlocking { cache.failSuspendChecked(checked) } }.exceptionOrNull().assert().isSameAs(checked)
     }
 
     @Test
