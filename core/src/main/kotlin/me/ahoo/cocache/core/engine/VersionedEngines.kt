@@ -51,11 +51,15 @@ internal abstract class VersionedEngine<K : Any, V : Any>(
     internal val values: (Map<K, LocalEntry<Versioned<V?>>?>) -> Map<K, V> = { valuesOf(it, unwrap) }
     internal val lookups: (Map<K, LocalEntry<Versioned<V?>>?>) -> Map<K, Lookup<V>> = { lookupsOf(it, unwrap) }
     internal val answer: (LocalEntry<Versioned<V?>>) -> V? = { answerOf(it)?.value }
-    internal val versionedAnswer: (LocalEntry<Versioned<V?>>) -> Versioned<V>? = { presentOf(answerOf(it)) }
+
+    /**
+     * `getVersioned` 不受 `unknownRead = ABSENT` 影响（`docs/architecture.md` §5.1、`UnknownReadMode`）：L1 读失败总是抛出。
+     */
+    internal val versionedAnswer: (LocalEntry<Versioned<V?>>) -> Versioned<V>? = { presentOf(answerOrThrow(it)) }
 
     internal fun valueOf(key: K): V? = answerOf(entryOf(key))?.value
 
-    internal fun versionedOf(key: K): Versioned<V>? = presentOf(answerOf(entryOf(key)))
+    internal fun versionedOf(key: K): Versioned<V>? = presentOf(answerOrThrow(entryOf(key)))
 
     internal fun valuesOf(keys: Collection<K>): Map<K, V> = valuesOf(resolveAll(keys), unwrap)
 
@@ -71,12 +75,23 @@ internal abstract class VersionedEngine<K : Any, V : Any>(
 
     internal suspend fun writeIfNewer(key: K, value: V, version: Long, ttl: Duration?, operation: String): VersionedPut {
         val versioned = Versioned<V?>(value, version)
-        val lifetime = ttl?.let(ttls::perCall) ?: ttls.versionedTtl(key, versioned)
-        return writes.write(key, versioned, version, lifetime, operation)
+        return writes.write(
+            key,
+            versioned,
+            version,
+            { ttl?.let(ttls::perCall) ?: ttls.versionedTtl(key, versioned) },
+            operation
+        )
     }
 
     internal suspend fun deleteIfNewer(key: K, version: Long, ttl: Duration?, operation: String): VersionedPut =
-        writes.write(key, null, version, ttl?.let(ttls::perCallTombstone) ?: ttls.versionedTtl(key, null), operation)
+        writes.write(
+            key,
+            null,
+            version,
+            { ttl?.let(ttls::perCallTombstone) ?: ttls.versionedTtl(key, null) },
+            operation
+        )
 
     internal suspend fun purgeKey(key: K) {
         deleteStorageKeys(listOf(storageKey(key)), PURGE)

@@ -13,6 +13,7 @@
 
 package me.ahoo.cocache.core.engine
 
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.yield
 import me.ahoo.test.asserts.assert
@@ -133,6 +134,29 @@ class RunAsyncTest {
             result.cancel(true)
             gate.complete("v")
             finished.get(5, TimeUnit.SECONDS).assert().isEqualTo("v")
+        } finally {
+            context.close()
+        }
+    }
+
+    /**
+     * 竞态窗口（TOCTOU）：`close()` 在 `if (closed)` 检查通过之后、`scope.future` 挂载子 Job 之前取消了作用域。
+     * 协程体入口的 `ensureActive()` 必须立刻以取消退出，绝不启动 `block`（避免 UNDISPATCHED 同步进入不可取消的 L1 写入或读取）。
+     */
+    @Test
+    fun runAsyncWithCancelledScopeNeverStartsBlock() {
+        val context = AsyncContext(ForkJoinPool.commonPool())
+        try {
+            // 直接取消底层作用域，模拟 closed 标志尚未被当前线程观察到、但 scope 已被 close() 取消的精确窗口
+            context.scope.cancel("CacheRuntime closed.")
+            val started = AtomicBoolean()
+            val result = context.runAsync {
+                started.set(true)
+                "v"
+            }
+            val failure = runCatching { result.get(5, TimeUnit.SECONDS) }.exceptionOrNull()
+            failure.assert().isInstanceOf(CancellationException::class.java)
+            started.get().assert().withFailMessage { "block must not start on an already-cancelled scope" }.isFalse()
         } finally {
             context.close()
         }

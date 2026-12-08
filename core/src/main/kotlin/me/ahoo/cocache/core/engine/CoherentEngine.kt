@@ -36,6 +36,7 @@ import me.ahoo.cocache.core.FillKey
 import me.ahoo.cocache.core.FillObserver
 import me.ahoo.cocache.core.FillScope
 import me.ahoo.cocache.core.LoadOperation
+import me.ahoo.cocache.core.internal.BatchOutcome
 import me.ahoo.cocache.core.internal.Futures
 import me.ahoo.cocache.core.internal.SingleFlight
 import me.ahoo.cocache.core.internal.runSync
@@ -1061,9 +1062,9 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
         fill: FillScope?
     ): Map<String, LocalEntry<V>> {
         val observed = pending.keys.associateWith { stamps.current(it) }
-        val loaded = flights.executeAllSuspending(pending.keys, scope) { led ->
-            val results = loadAllThrough(led.associateWith { pending.getValue(it).first() }, source)
-            if (fill == null) results else results.mapValues { it.value.ownedBy(fill) }
+        val loaded = flights.executeAllOutcomes(pending.keys, scope) { led ->
+            val outcome = loadAllThrough(led.associateWith { pending.getValue(it).first() }, source)
+            if (fill == null) outcome else outcome.mapValues { it.ownedBy(fill) }
         }
         return pending.mapValues { (storageKey, sourceKeys) ->
             val result = loaded[storageKey]
@@ -1080,7 +1081,10 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
      * 批量路径不等待其它节点的 lease（这些 key 直接回源且不写 L1）；损坏的载荷与单 key 路径一样条件回收。
      */
     @Suppress("TooGenericExceptionCaught")
-    private suspend fun loadAllThrough(led: Map<String, K>, source: CoreSource<K, V>?): Map<String, Loaded<V>> {
+    private suspend fun loadAllThrough(
+        led: Map<String, K>,
+        source: CoreSource<K, V>?
+    ): BatchOutcome<String, Loaded<V>> {
         val loadStamps = led.keys.associateWith { stamps.current(it) }
         val readKeys = batchReadKeys(led)
         val leases = batchLeases(readKeys)
@@ -1091,7 +1095,14 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
         } catch (e: Exception) {
             rethrowIfFatal(e)
             if (source == null || readFailure == ReadFailureMode.THROW) {
-                return unansweredAll(led.keys, loadStamps, e)
+                val unknown = unansweredAll(readKeys, loadStamps, e)
+                if (readKeys.size == led.size) {
+                    return BatchOutcome(unknown)
+                }
+                // 失效仍在重试中的 key 已从 readKeys 排除（不读 L1）：只把读了 L1 的 key 判为 Unknown，其余绕过 L1 完成
+                val pending = led.filterKeys { it !in unknown }
+                val bypassed = stepAll(pending, emptyMap(), loadStamps, emptyMap(), source, readAt)
+                return BatchOutcome(unknown + bypassed.succeeded, bypassed.failed)
             }
             onRemoteFailure("readAll", readKeys.first(), e)
             emptyMap()
@@ -1125,7 +1136,7 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
         leases: Map<String, LeaseRequest>,
         source: CoreSource<K, V>?,
         readAt: Long
-    ): Map<String, Loaded<V>> {
+    ): BatchOutcome<String, Loaded<V>> {
         val plan = BatchPlan<V>()
         val toLoad = plan.toLoad
         val loaded: LoadedBatch<K, V>?
@@ -1142,13 +1153,12 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
             releaseAll(toLoad)
             completeBatchWithoutLoader(led, toLoad, loadStamps, plan.unrefreshable, plan.bypassed, plan.result)
         }
-        val reclaimFailure = reclaimAll(led, plan.corrupt, loadStamps, leases, source, plan.result)
-        (plan.failure ?: reclaimFailure)?.let { throw it }
-        return plan.result
+        reclaimAll(led, plan.corrupt, loadStamps, leases, source, plan)
+        return BatchOutcome(plan.result, plan.failures)
     }
 
     /**
-     * 逐 key 判定（[batchStep]），记入 [plan]：命中的 key 完成（填入 L2），其余 key 待回源或待回收，读不懂的 key 记下第一个失败。
+     * 逐 key 判定（[batchStep]），记入 [plan]：命中的 key 完成（填入 L2），其余 key 待回源或待回收，读不懂的 key 逐 key 记下失败。
      * 在 [stepAll] 的清理边界内：判定抛出时（如解码命中的 key 时 `Codec` 抛出 `Error`），这次读取取得的 lease 由它释放。
      */
     @Suppress("LongParameterList")
@@ -1170,10 +1180,10 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
                     if (!step.absent) plan.bypassed.add(storageKey)
                 }
                 is BatchStep.Done -> plan.result[storageKey] = Loaded(step.entry, stamp)
-                is BatchStep.Failed -> plan.fail(step.error)
+                is BatchStep.Failed -> plan.fail(storageKey, step.error)
                 is BatchStep.Corrupt -> {
                     val foreign = foreignFormatFailure(storageKey, step.read, step.error, source != null)
-                    if (foreign == null) plan.corrupt[storageKey] = step else plan.fail(foreign)
+                    if (foreign == null) plan.corrupt[storageKey] = step else plan.fail(storageKey, foreign)
                 }
             }
         }
@@ -1191,7 +1201,8 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
         lease?.token?.takeIf { read is L1Read.Miss && read.leaseGranted }
 
     /**
-     * 逐个条件回收损坏的 key 后回源（与单 key 路径一致，否则损坏的载荷会一直留到 L1 过期）；返回第一个失败，不中断其余 key。
+     * 逐个条件回收损坏的 key 后回源（与单 key 路径一致，否则损坏的载荷会一直留到 L1 过期）；非致命失败逐 key 记入 [plan]，不中断其余 key。
+     * 取消、中断与运行时关闭之后的失败经 [rethrowIfFatal] 立即中断循环，不再对后续 key 发起回收。
      * 命中没有取得 lease，回收之前不持有令牌。
      */
     @Suppress("TooGenericExceptionCaught", "LongParameterList")
@@ -1201,22 +1212,19 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
         loadStamps: Map<String, Long>,
         leases: Map<String, LeaseRequest>,
         source: CoreSource<K, V>?,
-        result: MutableMap<String, Loaded<V>>
-    ): Exception? {
-        var failure: Exception? = null
+        plan: BatchPlan<V>
+    ) {
         for ((storageKey, step) in corrupt) {
             val stamp = loadStamps.getValue(storageKey)
             val lease = leases.getValue(storageKey)
             try {
                 val entry = onCorrupt(led.getValue(storageKey), storageKey, step.read, stamp, lease, source, step.error)
-                result[storageKey] = Loaded(entry, stamp)
-            } catch (e: CancellationException) {
-                throw e
+                plan.result[storageKey] = Loaded(entry, stamp)
             } catch (e: Exception) {
-                failure = failure ?: e
+                rethrowIfFatal(e)
+                plan.fail(storageKey, e)
             }
         }
-        return failure
     }
 
     private fun batchReadKeys(led: Map<String, K>): List<String> =
@@ -1534,12 +1542,13 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * 编码在第一次递增之前（异步变体在调用方线程上）完成。
+     * 编码在第一次递增之前（异步变体在调用方线程上）完成；先检查可写、key 与编码，最后才计算按调用寿命（避免被拒绝或非法 key 污染 `observedEntryTtl` / `ttlClamped`）。
      */
-    internal suspend fun putWithTtl(key: K, value: V, ttl: Duration?) {
+    internal suspend fun putWithTtl(key: K, value: V, ttlOf: () -> Duration?) {
+        requireWritable()
         val storageKey = storageKey(key)
         val envelope = content.encode(value)
-        val bounded = ttl?.boundedTtl()
+        val bounded = ttlOf()?.boundedTtl()
         val storageKeys = listOf(storageKey)
         write(
             storageKeys,
@@ -1552,10 +1561,32 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
      * 一次 [write] 覆盖全部存储 key：戳与 L2 淘汰的顺序对整批成立，L1 批量写入、整批广播一次。
      */
     internal suspend fun putAllWithTtl(entries: Map<K, V>, ttlOf: (K, V) -> Duration?) {
+        requireWritable()
         if (entries.isEmpty()) {
             return
         }
         val puts = putsOf(entries, ttlOf)
+        val storageKeys = puts.map { it.key }
+        write(
+            storageKeys,
+            { frame -> store.putAll(puts, frame) },
+            onFailure = putFailure("putAll", storageKeys)
+        )
+    }
+
+    /**
+     * 带统一按调用寿命的批量写入：先检查可写与非空、校验全部 key 并编码，再调用一次 [TtlRules.perCall]（避免空批、只读拒绝或非法 key 触发钳制计数或记录按条目寿命）。
+     */
+    internal suspend fun putAllWithPerCallTtl(entries: Map<K, V>, ttl: Duration) {
+        requireWritable()
+        if (entries.isEmpty()) {
+            return
+        }
+        val latest = LinkedHashMap<String, Map.Entry<K, V>>(entries.size)
+        entries.entries.forEach { latest[storageKey(it.key)] = it }
+        val encoded = latest.mapValues { (_, entry) -> content.encode(entry.value) }
+        val bounded = ttls.perCall(ttl).boundedTtl()
+        val puts = encoded.map { (storageKey, envelope) -> Put(storageKey, envelope, bounded) }
         val storageKeys = puts.map { it.key }
         write(
             storageKeys,
@@ -1824,11 +1855,10 @@ private class BatchPlan<V> {
     val unrefreshable = HashSet<String>()
     val bypassed = HashSet<String>()
     val corrupt = LinkedHashMap<String, BatchStep.Corrupt>()
-    var failure: Exception? = null
-        private set
+    val failures = LinkedHashMap<String, Throwable>()
 
-    fun fail(error: Exception) {
-        failure = failure ?: error
+    fun fail(storageKey: String, error: Exception) {
+        failures.putIfAbsent(storageKey, error)
     }
 }
 

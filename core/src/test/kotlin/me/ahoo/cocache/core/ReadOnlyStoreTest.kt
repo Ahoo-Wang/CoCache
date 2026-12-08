@@ -118,6 +118,8 @@ class ReadOnlyStoreTest {
 
         val admin = requireNotNull(reader.admin(name))
         admin.readOnly.assert().isTrue()
+        // 被拒绝的写入不得污染 observedEntryTtl（否则驱逐检查会把只读缓存误判为会过期）
+        admin.observedEntryTtl.assert().isNull()
         requireNotNull(writer.admin(name)).readOnly.assert().isFalse()
         assertReadOnly(name, runCatching { admin.invalidateEncoded("k") }.exceptionOrNull())
         assertReadOnly(name, runCatching { admin.broadcastEncoded("k") }.exceptionOrNull())
@@ -141,6 +143,8 @@ class ReadOnlyStoreTest {
         { store.put("k", "x", Duration.ofMinutes(1)) },
         { store.putAll(mapOf("k" to "x")) },
         { store.putAll(mapOf("k" to "x"), Duration.ofMinutes(1)) },
+        { store.putAll(emptyMap()) },
+        { store.putAll(emptyMap(), Duration.ofMinutes(1)) },
         { store.delete("k") },
         { store.deleteIfMatch("k", digest) },
         { store.putIfMatch("k", null, "x") },
@@ -149,6 +153,8 @@ class ReadOnlyStoreTest {
         { store.async().put("k", "x", Duration.ofMinutes(1)).join() },
         { store.async().putAll(mapOf("k" to "x")).join() },
         { store.async().putAll(mapOf("k" to "x"), Duration.ofMinutes(1)).join() },
+        { store.async().putAll(emptyMap()).join() },
+        { store.async().putAll(emptyMap(), Duration.ofMinutes(1)).join() },
         { store.async().delete("k").join() },
         { store.async().deleteIfMatch("k", digest).join() },
         { store.async().putIfMatch("k", null, "x").join() },
@@ -157,6 +163,8 @@ class ReadOnlyStoreTest {
         { Suspending.await { store.suspending().put("k", "x", Duration.ofMinutes(1)) } },
         { Suspending.await { store.suspending().putAll(mapOf("k" to "x")) } },
         { Suspending.await { store.suspending().putAll(mapOf("k" to "x"), Duration.ofMinutes(1)) } },
+        { Suspending.await { store.suspending().putAll(emptyMap()) } },
+        { Suspending.await { store.suspending().putAll(emptyMap(), Duration.ofMinutes(1)) } },
         { Suspending.await { store.suspending().delete("k") } },
         { Suspending.await { store.suspending().deleteIfMatch("k", digest) } },
         { Suspending.await { store.suspending().putIfMatch("k", null, "x") } },
@@ -171,15 +179,18 @@ class ReadOnlyStoreTest {
         versionedReader.getVersioned("k").assert().isEqualTo(Versioned("v", 3))
         listOf<() -> Any?>(
             { versionedReader.putIfNewer("k", "x", 4) },
+            { versionedReader.putIfNewer("k", "x", 4, Duration.ofMinutes(1)) },
             { versionedReader.putIfNewer("k", "x", 4, null) },
             { versionedReader.deleteIfNewer("k", 4) },
             { versionedReader.deleteIfNewer("k", 4, Duration.ofMinutes(1)) },
             { versionedReader.purge("k") },
             { versionedReader.async().putIfNewer("k", "x", 4).join() },
+            { versionedReader.async().putIfNewer("k", "x", 4, Duration.ofMinutes(1)).join() },
             { versionedReader.async().purge("k").join() },
             { Suspending.await { versionedReader.suspending().deleteIfNewer("k", 4) } },
             { requireNotNull(reader.admin("versioned")).purgeEncoded("k") },
         ).forEach { assertReadOnly("versioned", runCatching { it() }.exceptionOrNull()) }
+        requireNotNull(reader.admin("versioned")).observedEntryTtl.assert().isNull()
         versionedReader.getVersioned("k").assert().isEqualTo(Versioned("v", 3))
 
         val sets = setStoreSpec<String, String>("members") { elementCodec = StringCodec }
@@ -188,15 +199,28 @@ class ReadOnlyStoreTest {
         setReader["k"].assert().isEqualTo(setOf("a", "b"))
         listOf<() -> Any?>(
             { setReader.add("k", listOf("c")) },
+            { setReader.add("k", emptyList()) },
             { setReader.remove("k", listOf("a")) },
+            { setReader.remove("k", emptyList()) },
             { setReader.clear("k") },
             { setReader.put("k", setOf("c")) },
             { setReader.put("k", setOf("c"), Duration.ofMinutes(1)) },
             { setReader.putAll(mapOf("k" to setOf("c"))) },
             { setReader.putAll(mapOf("k" to setOf("c")), Duration.ofMinutes(1)) },
+            { setReader.putAll(emptyMap()) },
+            { setReader.putAll(emptyMap(), Duration.ofMinutes(1)) },
             { setReader.async().add("k", listOf("c")).join() },
+            { setReader.async().add("k", emptyList()).join() },
+            { setReader.async().remove("k", emptyList()).join() },
+            { setReader.async().putAll(emptyMap()).join() },
+            { setReader.async().putAll(emptyMap(), Duration.ofMinutes(1)).join() },
             { Suspending.await { setReader.suspending().clear("k") } },
+            { Suspending.await { setReader.suspending().add("k", emptyList()) } },
+            { Suspending.await { setReader.suspending().remove("k", emptyList()) } },
+            { Suspending.await { setReader.suspending().putAll(emptyMap()) } },
+            { Suspending.await { setReader.suspending().putAll(emptyMap(), Duration.ofMinutes(1)) } },
         ).forEach { assertReadOnly("members", runCatching { it() }.exceptionOrNull()) }
+        requireNotNull(reader.admin("members")).observedEntryTtl.assert().isNull()
         setReader["k"].assert().isEqualTo(setOf("a", "b"))
     }
 

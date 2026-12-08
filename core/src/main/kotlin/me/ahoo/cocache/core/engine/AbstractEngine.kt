@@ -287,7 +287,7 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
      * 什么也不改变。所有写入都经 [write]（`put`、`delete`、条件写入、按版本的写入、集合写入、运维的按 key 删除），只广播的
      * [broadcastEncoded] 与失效重试另行检查。
      */
-    private fun requireWritable() {
+    internal fun requireWritable() {
         if (readOnly) {
             throw UnsupportedOperationException(
                 "${apiType.simpleName}[$name] is read-only: this instance declared it readOnly, so it never writes or publishes. " +
@@ -410,8 +410,10 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
         val base = if (since == NOW) now else since
         val remoteExpiresAt = ttl?.let { base + it.toMillis() } ?: FOREVER
         val expiresAt = minOf(remoteExpiresAt, base + maxAge.toMillis())
-        val refreshAt = if (value != null && refreshable) refreshAtOf(now, remoteExpiresAt, backoff) else FOREVER
-        if (refreshAt == FOREVER && backoff == 0L && refreshesAhead(value, remoteExpiresAt, expiresAt > now)) {
+        // 带版本的墓碑（Versioned(null, v)）在引擎中非 null，但对用户是不存在（shownValueOf 为 null），不参与提前刷新
+        val present = value != null && shownValueOf(value) != null
+        val refreshAt = if (present && refreshable) refreshAtOf(now, remoteExpiresAt, backoff) else FOREVER
+        if (refreshAt == FOREVER && backoff == 0L && refreshesAhead(present, remoteExpiresAt, expiresAt > now)) {
             metrics.refreshSkipped()
         }
         return LocalEntry(value, expiresAt, refreshAt)
@@ -420,8 +422,8 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
     /**
      * 提前刷新本该覆盖这个副本：有值、有限寿命、缓存设了刷新窗口，且副本会写入 L2（[live]：读完时还没有到期）。
      */
-    private fun refreshesAhead(value: V?, remoteExpiresAt: Long, live: Boolean): Boolean =
-        live && value != null && remoteExpiresAt != FOREVER && policy.refreshWindow != null
+    private fun refreshesAhead(present: Boolean, remoteExpiresAt: Long, live: Boolean): Boolean =
+        live && present && remoteExpiresAt != FOREVER && policy.refreshWindow != null
 
     private fun refreshAtOf(now: Long, remoteExpiresAt: Long, backoff: Long): Long {
         val window = policy.refreshWindow

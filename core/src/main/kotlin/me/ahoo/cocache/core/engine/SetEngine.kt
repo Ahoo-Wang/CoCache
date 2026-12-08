@@ -26,6 +26,7 @@ import me.ahoo.cocache.api.spi.Put
 import me.ahoo.cocache.core.CacheAdmin
 import me.ahoo.cocache.core.ForeignFormatException
 import me.ahoo.cocache.core.SetStoreSpec
+import me.ahoo.cocache.core.internal.BatchOutcome
 import me.ahoo.cocache.core.internal.Futures
 import me.ahoo.cocache.core.internal.LoadingKeys
 import me.ahoo.cocache.core.internal.runSync
@@ -224,7 +225,7 @@ internal class SetEngine<K : Any, E : Any>(
     private suspend fun loadEntries(storageKeys: Collection<String>): Map<String, LocalEntry<Set<E>>> {
         val distinct = storageKeys.distinct()
         val observed = distinct.associateWith { stamps.current(it) }
-        val loaded = flights.executeAllSuspending(distinct, scope) { led -> loadAllThrough(led) }
+        val loaded = flights.executeAllOutcomes(distinct, scope) { led -> loadAllThrough(led) }
         return observed.mapValues { (storageKey, stamp) ->
             val result = loaded[storageKey]
             if (result != null && result.stamp >= stamp) result.entry else loadEntry(storageKey)
@@ -233,10 +234,11 @@ internal class SetEngine<K : Any, E : Any>(
 
     /**
      * 一次 L1 批量读取（不申请 lease）。整批读失败时每个 key 都没有答案（[Unanswered]），不写任何一层，计入一次 `remoteFailures`。
-     * 某个 key 的内容读不懂（[onHit] 抛出）时，先完成其余 key（填充 L2），再抛出第一个失败，同单 key 路径的读取抛出它。
+     * 某个 key 的内容读不懂（[onHit] 抛出）时，先完成其余 key（填充 L2）并逐 key 记下失败（[BatchOutcome]），
+     * 不牵连同批中合并到其它健康 key 的等待者，最后向本次批量调用方抛出第一个失败。
      */
     @Suppress("TooGenericExceptionCaught")
-    private suspend fun loadAllThrough(storageKeys: List<String>): Map<String, Loaded<Set<E>>> {
+    private suspend fun loadAllThrough(storageKeys: List<String>): BatchOutcome<String, Loaded<Set<E>>> {
         val loadStamps = storageKeys.associateWith { stamps.current(it) }
         // 读取之前取时刻，整批共用（#877）：副本的寿命从它算起，前面 key 的解码时间不累加到后面 key 上
         val readAt = clock.nowMillis()
@@ -244,20 +246,19 @@ internal class SetEngine<K : Any, E : Any>(
             metrics.remoteFailure()
             log.warn(error) { "SetStore[$name] - keys$storageKeys - remote read failed: no answer (Unknown)." }
             val unknown = Unanswered<Set<E>>(CacheReadException(name, "readAll", error))
-            return storageKeys.associateWith { Loaded(unknown, loadStamps.getValue(it)) }
+            return BatchOutcome(storageKeys.associateWith { Loaded(unknown, loadStamps.getValue(it)) })
         }
         val result = LinkedHashMap<String, Loaded<Set<E>>>()
-        var failure: Exception? = null
+        val failures = LinkedHashMap<String, Throwable>()
         for (storageKey in storageKeys) {
             try {
                 val read = checkNotNull(reads[storageKey]) { "SetStore[$name] - readAll returned no $storageKey." }
                 result[storageKey] = loaded(storageKey, read, loadStamps.getValue(storageKey), readAt)
             } catch (e: Exception) {
-                failure = failure ?: e
+                failures[storageKey] = e
             }
         }
-        failure?.let { throw it }
-        return result
+        return BatchOutcome(result, failures)
     }
 
     /**
@@ -360,14 +361,15 @@ internal class SetEngine<K : Any, E : Any>(
      * 写出非空集合时记下（[recordEntryTtl]，驱逐检查用）；策略寿命为 `null`。
      */
     private suspend fun putWithTtl(key: K, value: Set<E>, ttl: Duration?, entryTtl: Duration? = null) {
+        requireWritable()
         val storageKey = storageKey(key)
         if (value.isEmpty()) {
             clearStorageKey(storageKey)
             return
         }
-        entryTtl?.let(::recordEntryTtl)
         val envelope = Envelope.Members(encode(value))
         val bounded = ttl?.boundedTtl()
+        entryTtl?.let(::recordEntryTtl)
         write(
             listOf(storageKey),
             { frame -> store.put(storageKey, envelope, bounded, frame) },
@@ -376,12 +378,14 @@ internal class SetEngine<K : Any, E : Any>(
     }
 
     override fun putAll(entries: Map<K, Set<E>>) {
+        requireWritable()
         if (entries.isNotEmpty()) {
             runSync { putAllWithTtl(entries, policy.valueTtl()) }
         }
     }
 
     override fun putAll(entries: Map<K, Set<E>>, ttl: Duration) {
+        requireWritable()
         if (entries.isNotEmpty()) {
             runSync { putAllWithTtl(entries, ttl, entryTtl = ttl) }
         }
@@ -395,6 +399,7 @@ internal class SetEngine<K : Any, E : Any>(
      * `outcomeUnknown = true`，非原子广播时补发整批的帧，否则其它节点保留已覆盖的 key 的旧副本。[entryTtl] 同 [putWithTtl]。
      */
     private suspend fun putAllWithTtl(entries: Map<K, Set<E>>, ttl: Duration?, entryTtl: Duration? = null) {
+        requireWritable()
         if (entries.isEmpty()) {
             return
         }
@@ -439,6 +444,7 @@ internal class SetEngine<K : Any, E : Any>(
     }
 
     override fun add(key: K, elements: Collection<E>) {
+        requireWritable()
         if (elements.isNotEmpty()) {
             runSync { addMembers(key, elements) }
         }
@@ -448,6 +454,7 @@ internal class SetEngine<K : Any, E : Any>(
      * 加入元素（同步与异步共用的协程核心）：后端拒绝落在读不懂的内容上（[refuseForeign]），从不整体覆盖它。
      */
     private suspend fun addMembers(key: K, elements: Collection<E>) {
+        requireWritable()
         if (elements.isEmpty()) {
             return
         }
@@ -473,6 +480,7 @@ internal class SetEngine<K : Any, E : Any>(
     }
 
     override fun remove(key: K, elements: Collection<E>) {
+        requireWritable()
         if (elements.isNotEmpty()) {
             runSync { removeMembers(key, elements) }
         }
@@ -482,6 +490,7 @@ internal class SetEngine<K : Any, E : Any>(
      * 移除元素（同步与异步共用的协程核心），规则同 [addMembers]。
      */
     private suspend fun removeMembers(key: K, elements: Collection<E>) {
+        requireWritable()
         if (elements.isEmpty()) {
             return
         }
