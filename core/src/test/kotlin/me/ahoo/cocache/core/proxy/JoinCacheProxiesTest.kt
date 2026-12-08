@@ -15,15 +15,21 @@ package me.ahoo.cocache.core.proxy
 
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.runBlocking
 import me.ahoo.cocache.api.join.JoinCache
 import me.ahoo.cocache.api.join.JoinValue
 import me.ahoo.cocache.api.join.JoinView
 import me.ahoo.test.asserts.assert
 import org.junit.jupiter.api.Test
+import java.io.IOException
 
 class JoinCacheProxiesTest {
     interface UserJoinCache : JoinCache<String, String, String, String> {
         fun secondOf(key: String): String? = get(key)?.secondValue
+
+        suspend fun failSuspendChecked(error: Throwable): String {
+            throw error
+        }
 
         override fun get(key: String): JoinValue<String, String, String>?
 
@@ -98,6 +104,8 @@ class JoinCacheProxiesTest {
         cache.invalidate("a", "k")
         verify(exactly = 1) { target.invalidate("a") }
         verify(exactly = 1) { target.invalidate("a", "k") }
+        val checked = IOException("join-suspend-default")
+        runCatching { runBlocking { cache.failSuspendChecked(checked) } }.exceptionOrNull().assert().isSameAs(checked)
         JoinCacheProxies.targetOf(cache).assert().isSameAs(target)
         JoinCacheProxies.targetOf(target).assert().isNull()
         JoinCacheProxies.targetOf(

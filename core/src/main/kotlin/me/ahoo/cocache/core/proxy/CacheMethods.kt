@@ -91,14 +91,19 @@ internal object CacheMethods {
         if (method.name != cacheMethod.name || !parametersMatch(method, cacheMethod)) {
             return false
         }
-        val declared = continuationResultOf(method)?.let { rawOf(it) } ?: method.returnType
+        val declared = continuationResultOf(method)?.let {
+            if (it === INVALID_CONTINUATION_RESULT) {
+                return false
+            }
+            rawOf(it)
+        } ?: method.returnType
         val result = resolve(continuationResultOf(cacheMethod) ?: cacheMethod.genericReturnType, arguments)
         return resultMatches(boxed(declared), result)
     }
 
     /**
      * 挂起方法交给调用方的结果类型：挂起方法擦除后返回 `Object`，结果类型是最后一个参数 `Continuation<in T>` 的 `T`。
-     * 不是挂起方法时为 `null`。
+     * 不是挂起方法时为 `null`；`Continuation<*>` / `Continuation<out T>` 没有下界（无法安全接收结果）时返回 [INVALID_CONTINUATION_RESULT]。
      */
     private fun continuationResultOf(method: Method): Type? {
         val last = method.genericParameterTypes.lastOrNull()
@@ -106,8 +111,17 @@ internal object CacheMethods {
             return null
         }
         val result = last.actualTypeArguments[0]
-        return if (result is WildcardType) result.lowerBounds[0] else result
+        return if (result is WildcardType) {
+            result.lowerBounds.firstOrNull() ?: INVALID_CONTINUATION_RESULT
+        } else {
+            result
+        }
     }
+
+    /**
+     * 无下界通配符 `Continuation` 参数（`Continuation<*>` / `Continuation<? extends T>`）的哨兵结果类型。
+     */
+    private val INVALID_CONTINUATION_RESULT: Type = object : Type {}
 
     /**
      * 结果类型 [cache] 是可声明类型自己的类型变量（业务泛型，如 `get` 的 `V`）时可以收窄为具体的值类型（`V` → `User`）：

@@ -144,6 +144,32 @@ class MiscTest {
         policy.backoff(2).assert().isEqualTo(Duration.ofMillis(200))
         policy.backoff(3).assert().isEqualTo(Duration.ofMillis(350))
         policy.backoff(100).assert().isEqualTo(Duration.ofMillis(350))
+
+        // 大初始退避与高重试次数不能因 Long 左移溢出为负时长
+        val large = RetryPolicy(
+            maxAttempts = 32,
+            initialBackoff = Duration.ofDays(100),
+            maxBackoff = Duration.ofDays(200),
+        )
+        large.backoff(1).assert().isEqualTo(Duration.ofDays(100))
+        large.backoff(2).assert().isEqualTo(Duration.ofDays(200))
+        large.backoff(3).assert().isEqualTo(Duration.ofDays(200))
+        large.backoff(31).assert().isEqualTo(Duration.ofDays(200))
+        large.backoff(100).assert().isEqualTo(Duration.ofDays(200))
+
+        val hugeCap = RetryPolicy(
+            maxAttempts = 32,
+            initialBackoff = Duration.ofMillis(Long.MAX_VALUE / 2),
+            maxBackoff = Duration.ofMillis(Long.MAX_VALUE),
+        )
+        hugeCap.backoff(1).assert().isEqualTo(Duration.ofMillis(Long.MAX_VALUE / 2))
+        hugeCap.backoff(2).assert().isEqualTo(Duration.ofMillis(Long.MAX_VALUE - 1))
+        hugeCap.backoff(3).assert().isEqualTo(Duration.ofMillis(Long.MAX_VALUE))
+        hugeCap.backoff(31).assert().isEqualTo(Duration.ofMillis(Long.MAX_VALUE))
+
+        val fixed = RetryPolicy(initialBackoff = Duration.ofSeconds(5), maxBackoff = Duration.ofSeconds(5))
+        fixed.backoff(1).assert().isEqualTo(Duration.ofSeconds(5))
+        fixed.backoff(31).assert().isEqualTo(Duration.ofSeconds(5))
         fun fails(
             block: () -> Any
         ) = runCatching(block).exceptionOrNull().assert().isInstanceOf(IllegalArgumentException::class.java)
