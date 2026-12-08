@@ -5,7 +5,46 @@ description: CoCache 版本发布历史和重要变更。
 
 # 更新日志
 
-## v8.2.0（当前版本） {#v8-2-0}
+## v8.2.1（当前版本） {#v8-2-1}
+
+**模块组：** `me.ahoo.cocache` · 修订版本：包含核心引擎、Redis 后端与 Spring 集成中的 23 处缺陷修复（#1040–#1043）以及依赖更新。API、线格式与频道都不变，8.2.1 实例可以与 8.2.0、8.1.x、8.0.x 实例共用 Redis，逐台升级。
+
+### 修复：核心引擎并发、围栏、只读检查与墓碑预刷新 {#v8-2-1-core-engine}
+
+- **`CacheRuntime.close()` 与异步派发竞态**：`AsyncContext.runAsync` 现在在开始执行前检查协程取消状态（`ensureActive()`），防止 `close()` 返回之后异步或挂起写入与租约获取仍然启动。
+- **`SingleFlight` 批量读取的失败与重入隔离**：批量读取现在将成功 key 的结果发布给合并等待的 follower，仅让失败的 key 抛出错误（同时仍向批量调用方抛出首个失败）。注册调用前先检查全部 key 的重入情况，注册中途取消时唤醒 follower 重试，不再因其他 key 的错误连带失败。
+- **`InvalidationRetrier` 关闭竞态**：协调任务注册、关闭排空与取消归属，避免并发 `close()` 与重试执行或拒绝时重复触发 `onGiveUp`、`pending` 变为负数或静默丢失重试。
+- **`VersionedCache` 墓碑预刷新**：墓碑条目（`Versioned(null, v)`）不再安排 `refreshAt`、触发提前刷新或误增 `refreshSkipped`。
+- **只读检查与过早的 TTL / 截断记录**：写入方法现在先校验 `requireWritable()`，再执行空输入短路、key 校验、编码与 TTL 计算；`ttlOf`、`perCall` 与 `recordEntryTtl` 延后到可写性、非空输入、key 校验和编码全部通过后再执行。
+- **L1 故障下批量读取的待失效 key 处理**：在 `readFailure = THROW` 或外部源缓存下 `readAllRemote` 失败时，仅将远端读取的 key 标记为未应答，待失效的 key 仍正常绕过 L1 完成读取。
+- **批量回收的中断处理**：`reclaimAll` 遇到 `InterruptedException` 或关闭后的异步故障时立即中止，不再发出额外的 `RECLAIM` 或 `RELEASE` 调用。
+- **`unknownRead = ABSENT` 下的 `VersionedStore.getVersioned`**：与设计约定保持一致，`UnknownReadMode` 不作用于带版本读取。（#1040）
+
+### 修复：策略、接口代理与重试退避 {#v8-2-1-core-policy-proxy}
+
+- **`CachePolicy.Builder.tombstoneTtl(Ttl.FOREVER)`**：`Ttl.FOREVER` 现在按 L1 永不过期持久化，不再回退为 `valueTtl()`，同时保持校验与报告一致。
+- **`suspend` 默认代理方法的受检异常**：`DefaultMethods.invoke` 与 `ViewHandler.forward` 现在直接用原始异常恢复末尾的 `Continuation`，避免 JDK 代理将受检异常包装成 `UndeclaredThrowableException`。
+- **通配 `Continuation<*>` 校验**：接口代理校验现在明确以 `IllegalStateException` 拒绝上界与无界通配的 `Continuation` 返回类型。
+- **`RetryPolicy` 指数退避位移溢出**：指数退避计算在封顶前避免位移溢出。（#1041）
+
+### 修复：Redis 协议、分片 Pub/Sub、超时取消与驱逐检查 {#v8-2-1-redis}
+
+- **不存在 key 上的 `RECLAIM`**：`RECLAIM` Lua 脚本在 key 不存在（`kind == 'none'`）时立即返回 `0`，避免不存在的 key 误匹配空标量指纹并获取租约。
+- **`ShardedInvalidationChannel.ping()` 自抑制异常**：多个分片共享同一个超时异常实例时避免将其添加为自身的 suppressed 异常，确保故障分片正常断开而不抛出 `IllegalArgumentException`。
+- **`NOSCRIPT` 回退与超时取消竞态**：协调 `NOSCRIPT` 回退派发与命令取消，确保已超时的脚本绝不会派发未被取消的 `EVAL` / `EVAL_RO` 回退命令。
+- **分片重订阅后清理陈旧节点标记**：重订阅确认后清除 `staleNodes` 中的对应记录，避免后续真正的槽迁移 `sunsubscribed` 通知被误判为过期回执。
+- **无主节点时的 Cluster `maxmemory-policy` 检查**：Cluster 没有 `UPSTREAM` 分区时 `maxmemoryPolicies()` 抛出异常，`StoreEvictionRisk.assess()` 将空策略映射视为不可读，确保检查 fail closed 或回退到 `assume-maxmemory-policy`。
+- **`RedisBackend` 初始化失败资源回收与亚毫秒 `heartbeat`**：后端初始化失败时释放已创建的自有客户端资源、频道、连接与心跳；正的亚毫秒 `heartbeat` 间隔向上钳位至至少 1 ms，避免调度抛出 `IllegalArgumentException`。（#1042）
+
+### 修复：Spring 事务集成、驱逐检查与分层配置 {#v8-2-1-spring}
+
+- **`StoreEvictionCheck.evaluateCreation` 结论污染**：启动后被拒绝的权威存储创建不再在抛出异常前修改 `assessed` 与 `verdict`，防止 `/actuator/health/cocache` 永久报告被拒绝的缓存。
+- **`TransactionalFillObserver` 提交后填充门控**：事务离开 `OPEN` 阶段后，后续 `afterCommit` 回调或完成补偿阶段的读取不再被误判为事务内私有加载。
+- **`CoCacheSpringCache.evictIfPresent` 重复失效**：分别处理 `OPEN`、`COMPLETING` 与 `COMPLETED` 阶段，避免 `evictIfPresent` 触发重复的 L1 失效或重复的错误处理器回调。
+- **解锁 `key-prefix` 时的 `WARN` 日志**：在 `cocache.caches.[name].unlock` 中解锁库锁定的 `key-prefix` 时按文档输出 `WARN` 警告。
+- **亚毫秒 `store-eviction-check-interval`**：正的亚毫秒间隔在调度前钳位至至少 1 ms，避免启动时抛出 `IllegalArgumentException`。（#1043）
+
+## v8.2.0 {#v8-2-0}
 
 **模块组：** `me.ahoo.cocache` · 次版本：启动时的驱逐检查不再因一次慢应答失败、评审发现的七个修复、按 Spring Boot 4.2.0 构建，以及 Spring Boot 4.2 上的 Redis Cluster 用户需要的修复。只新增一个公开方法（`RedisBackend.readMaxmemoryPolicies()`）、不删除任何内容；线格式与频道都不变，8.2.0 实例可以与 8.1.x、8.0.x 实例共用 Redis，逐台升级。有两处修复改变了可能察觉到的行为：解码为 `null` 的内容现在让没有数据源的读取失败，而不是读作不存在（[详情](#v8-2-0-null-decode)）；按缓存的条目消除了 `defaults` 引起的冲突时，未锁定的刷新窗口现在保留（[详情](#v8-2-0-per-cache-window-repair)）。
 
