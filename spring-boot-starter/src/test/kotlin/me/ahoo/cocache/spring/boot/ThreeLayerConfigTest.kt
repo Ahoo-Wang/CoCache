@@ -828,8 +828,20 @@ class ThreeLayerConfigTest {
         report("pinned").skipped.assert().contains(
             PolicyReport.Skipped("cocache.key-prefix", "cocache", "the key prefix is locked by $LIBRARY")
         )
-        factory.create(external("unlocked") { keyPrefix = "lib:" }, pinned)
+        val logger = LoggerFactory.getLogger(PolicyLayering::class.java) as Logger
+        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        try {
+            factory.create(external("unlocked") { keyPrefix = "lib:" }, pinned)
+        } finally {
+            logger.detachAppender(appender)
+        }
         storageKey("unlocked").assert().isEqualTo("x:unlocked:k")
+        appender.list.filter { it.level == Level.WARN }.map { it.formattedMessage }.single().assert()
+            .contains("Cache[unlocked]")
+            .contains("key-prefix=x:")
+            .contains("unlocked")
+            .contains(LIBRARY)
         failure {
             factory("cocache.caches.locked.key-prefix" to "x:")
                 .create(external("locked") { keyPrefix = "lib:" }, pinned)

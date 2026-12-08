@@ -138,6 +138,13 @@ internal class TransactionalOperations private constructor() : TransactionSynchr
     private var phase = Phase.OPEN
 
     /**
+     * 本事务尚未开始执行提交或回滚操作：进入 [Phase.COMPLETING] / [Phase.COMPLETED] 之后数据源已经提交或回滚，
+     * 之后的回源不再门控也不再记录。
+     */
+    val isOpen: Boolean
+        get() = phase == Phase.OPEN
+
+    /**
      * 登记在事务结束之后失效 [keys]；失败交给 [onFailure]，为 `null` 时聚合抛出。本事务正在执行提交操作或已经完成时立即失效，
      * 失败同样交给 [onFailure]，为 `null` 时抛给调用方；正在执行提交操作时先取代尚未执行的同 key 写入。
      */
@@ -150,6 +157,24 @@ internal class TransactionalOperations private constructor() : TransactionSynchr
             invalidateTarget(Target(cache, onFailure), keys)?.let { throw it }
             return
         }
+        registerInvalidation(cache, keys, onFailure)
+    }
+
+    /**
+     * 供即将自行立即失效的调用方（如 `CoCacheSpringCache.evictIfPresent`）使用：
+     * - [Phase.OPEN]：登记到事务结束之后再失效一次；
+     * - [Phase.COMPLETING]：本事务正在执行提交操作，先取代尚未执行的同 key 推迟写入，不在这里重复失效（由调用方执行那一次）；
+     * - [Phase.COMPLETED]：事务已经完成，什么也不做（由调用方执行那一次）。
+     */
+    fun invalidateAfterTransaction(cache: Cache<*, *>, key: Any, onFailure: InvalidationFailureHandler?) {
+        when (phase) {
+            Phase.OPEN -> registerInvalidation(cache, listOf(key), onFailure)
+            Phase.COMPLETING -> supersededAt[entryOf(cache, key)] = ++sequence
+            Phase.COMPLETED -> Unit
+        }
+    }
+
+    private fun registerInvalidation(cache: Cache<*, *>, keys: Collection<Any>, onFailure: InvalidationFailureHandler?) {
         val current = ++sequence
         for (key in keys) {
             val fillKey = FillKey.of(cache, key)
