@@ -47,6 +47,12 @@ class JavaPolicyFacadeTest {
 
         CachePolicy limited = DefaultPolicies.CACHE.toBuilder().maxConcurrent(new Concurrency.Max(4)).build();
         assertEquals(4, limited.getLoad().getMaxConcurrent());
+
+        CachePolicy foreverTombstone = DefaultPolicies.VERSIONED_CACHE.toBuilder()
+            .tombstoneTtl(Ttl.FOREVER)
+            .build();
+        assertNull(foreverTombstone.tombstoneTtl());
+        assertEquals(Duration.ofDays(36_500), foreverTombstone.getTombstoneTtl());
     }
 
     @Test

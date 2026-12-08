@@ -56,6 +56,29 @@ import kotlin.coroutines.intrinsics.startCoroutineUninterceptedOrReturn
 class ViewProxiesTest {
     interface UserCache : SuspendingCache<String, String> {
         suspend fun shout(key: String): String? = get(key)?.uppercase()
+
+        suspend fun failBeforeSuspend(key: String, error: Throwable): String? {
+            if (key.isEmpty()) {
+                throw error
+            }
+            return get(key)
+        }
+
+        fun failPlainChecked(error: Throwable): String {
+            throw error
+        }
+
+        fun failZeroArgsChecked(): String {
+            throw IOException("zero-args")
+        }
+
+        fun nonSuspendWithContinuation(error: Throwable, cont: Continuation<Any?>): String {
+            throw error
+        }
+
+        fun nullableContinuation(error: Throwable, cont: Continuation<Any?>?): Any? {
+            throw error
+        }
     }
 
     interface RedeclaredCache : SuspendingCache<String, String> {
@@ -210,6 +233,29 @@ class ViewProxiesTest {
         }.exceptionOrNull()
         error.assert().isInstanceOf(ExecutionException::class.java)
         requireNotNull(error).cause.assert().isSameAs(checked)
+
+        // 挂起 default 方法在挂起之前同步抛出受检异常时，经 Continuation 原样交还，不包装为 UndeclaredThrowableException（I-14）
+        users.failBeforeSuspend("1", checked).assert().isEqualTo("u-1")
+        runCatching { users.failBeforeSuspend("", checked) }.exceptionOrNull().assert().isSameAs(checked)
+        val runtimeFailure = IllegalStateException("sync-runtime")
+        runCatching { users.failBeforeSuspend("", runtimeFailure) }.exceptionOrNull().assert().isSameAs(runtimeFailure)
+        val fatal = AssertionError("sync-error")
+        runCatching { users.failBeforeSuspend("", fatal) }.exceptionOrNull().assert().isSameAs(fatal)
+
+        // 非挂起 default 方法（含显式 Continuation 参数但返回类型不是 Any，或传入 null Continuation）照 JDK 代理规则包装受检异常
+        val dummyContinuation = Continuation<Any?>(EmptyCoroutineContext) {}
+        runCatching { users.failPlainChecked(checked) }.exceptionOrNull()
+            .assert().isInstanceOf(UndeclaredThrowableException::class.java)
+            .cause().isSameAs(checked)
+        runCatching { users.failZeroArgsChecked() }.exceptionOrNull()
+            .assert().isInstanceOf(UndeclaredThrowableException::class.java)
+            .cause().isInstanceOf(IOException::class.java)
+        runCatching { users.nonSuspendWithContinuation(checked, dummyContinuation) }.exceptionOrNull()
+            .assert().isInstanceOf(UndeclaredThrowableException::class.java)
+            .cause().isSameAs(checked)
+        runCatching { users.nullableContinuation(checked, null) }.exceptionOrNull()
+            .assert().isInstanceOf(UndeclaredThrowableException::class.java)
+            .cause().isSameAs(checked)
     }
 
     /**

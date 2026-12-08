@@ -15,6 +15,7 @@ package me.ahoo.cocache.core.policy
 
 import me.ahoo.cocache.core.codec.StringCodec
 import me.ahoo.cocache.core.storeSpec
+import me.ahoo.cocache.core.versionedStoreSpec
 import me.ahoo.test.asserts.assert
 import org.junit.jupiter.api.Test
 import java.time.Duration
@@ -78,6 +79,42 @@ class CachePolicyTest {
         val unlimited = DefaultPolicies.CACHE.toBuilder().maxConcurrent(Concurrency.UNLIMITED).build()
         unlimited.load.maxConcurrent.assert().isNull()
         DefaultPolicies.CACHE.toBuilder().refreshWindow(RefreshWindow.OFF).build().refreshWindow.assert().isNull()
+    }
+
+    /**
+     * `tombstoneTtl(Ttl.FOREVER)` 以 `MAX_DURATION` 保存（与 `null` 的“未设置 / 继承 `valueTtl()`”区分），
+     * `tombstoneTtl()` 返回 `null`（永不过期），`PolicyField.TOMBSTONE_TTL` 读回 `Ttl.Forever`，且 `VersionedStoreSpec` 即使值有有限 `ttl` 也会拒绝。
+     */
+    @Test
+    fun typedForeverTombstoneTtlStaysForeverInsteadOfInheritingValueTtl() {
+        val builder = DefaultPolicies.VERSIONED_CACHE.toBuilder().tombstoneTtl(Ttl.FOREVER)
+        builder.written.assert().containsExactly(PolicyField.TOMBSTONE_TTL)
+        val forever = builder.build()
+        forever.tombstoneTtl.assert().isEqualTo(MAX_DURATION)
+        forever.tombstoneTtl().assert().isNull()
+        val draft = PolicyDraft(forever.toBuilder())
+        draft[PolicyField.TOMBSTONE_TTL].assert().isEqualTo(Ttl.Forever)
+        PolicyField.TOMBSTONE_TTL.describe(draft).assert().isEqualTo("forever")
+
+        val finite = DefaultPolicies.VERSIONED_CACHE.toBuilder()
+            .tombstoneTtl(Ttl.Finite(Duration.ofMinutes(2)))
+            .build()
+        finite.tombstoneTtl().assert().isEqualTo(Duration.ofMinutes(2))
+
+        val inherited = DefaultPolicies.VERSIONED_CACHE.toBuilder().ttlJitter(Duration.ZERO).build()
+        inherited.tombstoneTtl.assert().isNull()
+        inherited.tombstoneTtl().assert().isEqualTo(DefaultPolicies.VERSIONED_CACHE.ttl)
+
+        runCatching {
+            versionedStoreSpec<String, String>("ledger") {
+                codec = StringCodec
+                policy {
+                    ttl = Duration.ofHours(1)
+                    tombstoneTtl(Ttl.FOREVER)
+                }
+            }
+        }.exceptionOrNull().assert().isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("tombstoneTtl")
     }
 
     @Test
