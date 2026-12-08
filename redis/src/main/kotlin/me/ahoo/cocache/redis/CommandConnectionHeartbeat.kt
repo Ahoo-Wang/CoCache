@@ -63,7 +63,8 @@ internal class CommandConnectionHeartbeat(
         Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "cocache-redis-command-heartbeat").apply { isDaemon = true }
         }.apply {
-            scheduleWithFixedDelay(::beat, heartbeat.toMillis(), heartbeat.toMillis(), TimeUnit.MILLISECONDS)
+            val delayMs = heartbeat.toMillis().coerceAtLeast(1L)
+            scheduleWithFixedDelay(::beat, delayMs, delayMs, TimeUnit.MILLISECONDS)
         }
     } else {
         null

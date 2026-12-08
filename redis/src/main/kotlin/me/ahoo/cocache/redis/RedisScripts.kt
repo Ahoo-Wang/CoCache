@@ -482,6 +482,7 @@ return 1
 local function prefix(kind, f) return kind .. struct.pack('>I4', f) end
 local key = KEYS[1]
 local kind = redis.call('TYPE', key)['ok']
+if kind == 'none' then return 0 end
 local content
 if kind == 'string' then
   local v = redis.call('GET', key)

@@ -134,7 +134,11 @@ internal class ShardedInvalidationChannel(
             // 半开连接上 Lettuce 不会自行重连：断开该节点连接，由自动重连恢复并重新订阅
             cluster.getConnectionAsync(node.host, node.port).thenAccept { disconnect(it) }
             val first = failure
-            if (first == null) failure = error else first.addSuppressed(error)
+            if (first == null) {
+                failure = error
+            } else if (first !== error) {
+                first.addSuppressed(error)
+            }
         }
         failure?.let { throw it }
     }
@@ -212,7 +216,14 @@ internal class ShardedInvalidationChannel(
 
     private fun acknowledged(node: RedisClusterNode?, channel: ByteArray) {
         val name = String(channel, Charsets.UTF_8)
-        node?.uri?.let { subscribedNodes[name] = HostAndPort(it.host, it.port) } ?: subscribedNodes.remove(name)
+        val host = node?.uri?.let { HostAndPort(it.host, it.port) }
+        if (host != null) {
+            subscribedNodes[name] = host
+            // 该节点重新确认了订阅：清除旧节点退订忽略标记，避免后续真正的 slot 迁移被误忽略
+            staleNodes.remove(name, host)
+        } else {
+            subscribedNodes.remove(name)
+        }
         acknowledged(channel)
     }
 
