@@ -124,12 +124,17 @@ internal class SingleFlight<K : Any, R : Any>(
 
     private fun register(keys: Collection<K>, owner: Thread?, led: MutableMap<K, Call<R>>, joined: MutableMap<K, Call<R>>) {
         val loading = loadingKeys.get()
+        val current = Thread.currentThread()
+        // 在往 calls 登记任何 key 之前先检查整批 key 的重入：避免登记了前面的 key 之后在后面的 key 上抛出重入异常，
+        // 把不相关的重入异常传给已经合并到前面 key 的其它线程
+        for (key in keys) {
+            checkNotLoading(key, loading)
+            check(calls[key]?.owner !== current) { "Recursive call on the same key[$key] is not supported." }
+        }
         for (key in keys) {
             if (led.containsKey(key) || joined.containsKey(key)) {
                 continue
             }
-            // 注册之前先查本线程是否正在为它回源（#1000，同 executeSuspending）
-            checkNotLoading(key, loading)
             while (true) {
                 val call = Call<R>(owner, ticker.nanoTime())
                 val existing = calls.putIfAbsent(key, call)
@@ -137,8 +142,6 @@ internal class SingleFlight<K : Any, R : Any>(
                     led[key] = call
                     break
                 }
-                // 先查重入、再接管（同 executeSuspending）
-                checkNotReentrant(key, existing)
                 if (takeOverIfExpired(key, existing)) {
                     continue
                 }
@@ -148,18 +151,24 @@ internal class SingleFlight<K : Any, R : Any>(
         }
     }
 
-    private fun publish(led: Map<K, Call<R>>, loaded: Map<K, R>, results: MutableMap<K, R>) {
+    private fun publish(led: Map<K, Call<R>>, outcome: BatchOutcome<K, R>, results: MutableMap<K, R>) {
+        val loaded = outcome.succeeded
+        val failed = outcome.failed
         for ((key, call) in led) {
             calls.remove(key, call)
-            if (loaded.containsKey(key)) {
-                @Suppress("UNCHECKED_CAST")
-                val result = loaded[key] as R
-                call.future.complete(result)
-                results[key] = result
-            } else {
-                call.future.completeExceptionally(IllegalStateException("No result for key[$key]."))
+            val failure = failed[key]
+            when {
+                failure != null -> call.future.completeExceptionally(failure)
+                loaded.containsKey(key) -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val result = loaded[key] as R
+                    call.future.complete(result)
+                    results[key] = result
+                }
+                else -> call.future.completeExceptionally(IllegalStateException("No result for key[$key]."))
             }
         }
+        failed.values.firstOrNull()?.let { throw it }
     }
 
     private fun abandon(led: Map<K, Call<R>>, error: Throwable) {
@@ -289,11 +298,21 @@ internal class SingleFlight<K : Any, R : Any>(
      * leader 的位置与 [executeSuspending] 相同：同步变体在调用方线程上内联执行，异步变体在调用方的协程中执行，
      * 上下文中没有 [ExecutionMode] 的调用方改由 [scope] 执行。
      */
-    @Suppress("TooGenericExceptionCaught")
     suspend fun executeAllSuspending(
         keys: Collection<K>,
         scope: CoroutineScope,
         block: suspend (List<K>) -> Map<K, R>
+    ): Map<K, R> = executeAllOutcomes(keys, scope) { BatchOutcome(block(it)) }
+
+    /**
+     * 同 [executeAllSuspending]，但 [block] 可以逐 key 报告成功与失败（[BatchOutcome]）：成功的 key 照常发布给合并到它们的等待者，
+     * 失败的 key 只向等待该 key 的调用方失败，不牵连同批中健康的 key；最后把第一个失败抛给本次批量调用方。
+     */
+    @Suppress("TooGenericExceptionCaught")
+    suspend fun executeAllOutcomes(
+        keys: Collection<K>,
+        scope: CoroutineScope,
+        block: suspend (List<K>) -> BatchOutcome<K, R>
     ): Map<K, R> {
         val mode = coroutineContext[ExecutionMode]
         val inline = mode?.inline == true
@@ -302,7 +321,8 @@ internal class SingleFlight<K : Any, R : Any>(
         try {
             register(keys, if (inline) Thread.currentThread() else null, led, joined)
         } catch (error: Throwable) {
-            abandon(led, error)
+            // 登记阶段失败时这些 key 尚未开始加载：以 LeaderInterruptedException 释放，让已经合并过来的跟随者自行重试
+            abandon(led, LeaderInterruptedException(error))
             throw error
         }
         val results = LinkedHashMap<K, R>()
@@ -314,7 +334,15 @@ internal class SingleFlight<K : Any, R : Any>(
                 val own = CompletableFuture<Map<K, R>>()
                 scope.launch(callerElements(), CoroutineStart.UNDISPATCHED) {
                     runCatching { block(ledKeys) }.fold(
-                        { loaded -> own.complete(LinkedHashMap<K, R>().also { publish(led, loaded, it) }) },
+                        { outcome ->
+                            val partial = LinkedHashMap<K, R>()
+                            try {
+                                publish(led, outcome, partial)
+                                own.complete(partial)
+                            } catch (error: Throwable) {
+                                own.completeExceptionally(error)
+                            }
+                        },
                         { error ->
                             abandon(led, sharedFailure(error, isActive, false))
                             own.completeExceptionally(error)
@@ -326,13 +354,13 @@ internal class SingleFlight<K : Any, R : Any>(
                 // 同 lead：同步 leader 的回源记录只属于这次加载（#864）
                 val outer = if (inline) SourceInterrupts.enter() else null
                 try {
-                    val loaded = try {
+                    val outcome = try {
                         block(ledKeys)
                     } catch (error: Throwable) {
                         abandon(led, sharedFailure(error, coroutineContext.isActive, inline))
                         throw error
                     }
-                    publish(led, loaded, results)
+                    publish(led, outcome, results)
                 } finally {
                     if (inline) {
                         SourceInterrupts.exit(outer)
@@ -467,3 +495,15 @@ private object SourceInterrupts {
  */
 private class LeaderInterruptedException(cause: Throwable) :
     RuntimeException("The leader of this load was interrupted or cancelled.", cause)
+
+/**
+ * 批量加载的逐 key 结果（[SingleFlight.executeAllOutcomes]）：[succeeded] 中的 key 正常发布给合并的等待者，
+ * [failed] 中的 key 只向等待该 key 的调用方失败，最后向批量调用方抛出第一个失败。
+ */
+internal class BatchOutcome<K : Any, R : Any>(
+    val succeeded: Map<K, R>,
+    val failed: Map<K, Throwable> = emptyMap(),
+) {
+    fun mapValues(transform: (R) -> R): BatchOutcome<K, R> =
+        BatchOutcome(succeeded.mapValues { transform(it.value) }, failed)
+}

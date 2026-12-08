@@ -36,14 +36,15 @@ internal class VersionedWrites<K : Any, V : Any>(private val engine: CoherentEng
         key: K,
         value: V?,
         version: Long,
-        ttl: Duration?,
+        ttlOf: () -> Duration?,
         operation: String
     ): VersionedPut {
+        engine.requireWritable()
         requireVersion(version)
         val versioned = engine.requireVersioned(operation)
         val storageKey = engine.storageKey(key)
         val envelope = engine.content.envelopeOf(value)
-        val bounded = ttl?.boundedTtl()
+        val bounded = ttlOf()?.boundedTtl()
         var outcome: L1VersionedWrite? = null
         engine.write(
             listOf(storageKey),

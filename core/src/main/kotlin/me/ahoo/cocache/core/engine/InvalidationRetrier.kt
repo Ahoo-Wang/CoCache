@@ -19,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -29,6 +30,7 @@ internal class InvalidationRetrier(
     private val policy: RetryPolicy,
 ) {
     private val pending = AtomicInteger()
+    private val closed = AtomicBoolean(false)
 
     /**
      * 已调度、尚未执行的任务：关闭时逐个放弃（计入丢弃），而不是随调度器一起静默消失。
@@ -42,6 +44,9 @@ internal class InvalidationRetrier(
      * @return 是否接受；队列已满或调度器已关闭时返回 `false`
      */
     fun submit(action: () -> Unit, onRetry: () -> Unit, onSuccess: () -> Unit, onGiveUp: (Throwable) -> Unit): Boolean {
+        if (closed.get()) {
+            return false
+        }
         if (pending.incrementAndGet() > policy.capacity) {
             pending.decrementAndGet()
             return false
@@ -59,15 +64,31 @@ internal class InvalidationRetrier(
     private fun schedule(task: Task, attempt: Int): Boolean {
         val delay = policy.backoff(attempt).toMillis()
         scheduled.add(task)
+        if (closed.get()) {
+            return cancelScheduled(task)
+        }
         return try {
             scheduler.schedule({ if (scheduled.remove(task)) run(task, attempt) }, delay, TimeUnit.MILLISECONDS)
+            // 关闭可能落在 closed 检查与 scheduler.schedule 之间：补扫一次，防止任务留在即将关闭的调度器中无人放弃
+            if (closed.get()) {
+                drainClosed()
+            }
             true
         } catch (e: RejectedExecutionException) {
-            scheduled.remove(task)
-            pending.decrementAndGet()
             log.warn(e) { "Invalidation retry rejected by the scheduler." }
-            false
+            cancelScheduled(task)
         }
+    }
+
+    /**
+     * 调度被关闭或拒绝时撤销尚未执行的任务：只有本线程移除了任务（[close] 尚未接管它）才扣减计数并返回 `false`，
+     * 由调用方回调 `onGiveUp`；若 [close] 已移除并回调过 `onGiveUp`，返回 `true`，避免重复扣减计数或二次回调 `onGiveUp`。
+     */
+    private fun cancelScheduled(task: Task): Boolean = if (scheduled.remove(task)) {
+        pending.decrementAndGet()
+        false
+    } else {
+        true
     }
 
     @Suppress("TooGenericExceptionCaught")
@@ -91,9 +112,14 @@ internal class InvalidationRetrier(
     }
 
     /**
-     * 关闭：放弃全部尚未执行的重试（逐个回调 onGiveUp）。之后提交的任务会被调度器拒绝。
+     * 关闭：标记已关闭并放弃全部尚未执行的重试（逐个回调 onGiveUp）。之后提交或重新调度的任务立即拒绝或由 [drainClosed] 放弃。
      */
     fun close() {
+        closed.set(true)
+        drainClosed()
+    }
+
+    private fun drainClosed() {
         val error = IllegalStateException("Invalidation retrier closed.")
         scheduled.toList().forEach { task ->
             if (scheduled.remove(task)) {
