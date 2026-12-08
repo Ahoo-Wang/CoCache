@@ -96,7 +96,8 @@ internal abstract class RedisInvalidationChannel(
      * 启动心跳。子类注册完连接监听器之后调用，避免心跳在子类初始化完成前触发。
      */
     protected fun start() {
-        scheduler.scheduleWithFixedDelay(::beat, heartbeat.toMillis(), heartbeat.toMillis(), TimeUnit.MILLISECONDS)
+        val delayMs = heartbeat.toMillis().coerceAtLeast(1L)
+        scheduler.scheduleWithFixedDelay(::beat, delayMs, delayMs, TimeUnit.MILLISECONDS)
     }
 
     protected abstract fun subscribeAsync(channel: ByteArray): CompletableFuture<Void>

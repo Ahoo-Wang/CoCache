@@ -536,6 +536,30 @@ class RedisL1StoreTest {
     }
 
     /**
+     * 缺陷复现：不存在的 key（`TYPE` 为 `'none'`）绝不能被 `RECLAIM` 回收为 lease，即使期望指纹恰为格式 0 空标量的指纹
+     * （如原生 Set / 空格式 0 字符串在 `READ` 与 `RECLAIM` 之间被删除或过期）。
+     */
+    @Test
+    fun reclaimNeverSucceedsOnAnAbsentKey() {
+        val store = RedisTestSupport.backend().closing().l1Store(namespace)
+        val absent = key("absent")
+        val emptyFormat0 = ContentFingerprint.of(Envelope.Scalar(ByteArray(0)), RedisScripts.UNRECOGNIZED)
+        run { store.reclaim(absent, emptyFormat0, LeaseRequest(token(), Duration.ofMinutes(1))) }.assert().isFalse()
+        run { store.read(absent, null, null, null) }.assert().isEqualTo(L1Read.Miss(false))
+
+        val deleted = key("deleted")
+        RedisTestSupport.withCommands { commands ->
+            commands.set(deleted, "")
+            val hit = run { store.read(deleted, null, null, null) } as L1Read.Hit
+            hit.format.assert().isEqualTo(RedisScripts.UNRECOGNIZED)
+            commands.del(deleted)
+            val observed = ContentFingerprint.of(hit.envelope, hit.format)
+            run { store.reclaim(deleted, observed, LeaseRequest(token(), Duration.ofMinutes(1))) }.assert().isFalse()
+            commands.exists(deleted).assert().isEqualTo(0L)
+        }
+    }
+
+    /**
      * 记录写出的命令的首个 key（插在 Lettuce 的 `CommandHandler` 之前，同 [RedisCommandTimeoutTest]）：记录到的命令必然发往 Redis。
      */
     private class WrittenCommands : NettyCustomizer {
