@@ -50,11 +50,11 @@ internal class CacheEngine<K : Any, V : Any>(
     override fun lookupAll(keys: Collection<K>): Map<K, Lookup<V>> = lookupsOf(resolveAll(keys))
 
     override fun put(key: K, value: V) {
-        runSync { putWithTtl(key, value, ttls.putTtl(key, value)) }
+        runSync { putWithTtl(key, value) { ttls.putTtl(key, value) } }
     }
 
     override fun put(key: K, value: V, ttl: Duration) {
-        runSync { putWithTtl(key, value, ttls.perCall(ttl)) }
+        runSync { putWithTtl(key, value) { ttls.perCall(ttl) } }
     }
 
     override fun putAll(entries: Map<K, V>) {
@@ -65,8 +65,7 @@ internal class CacheEngine<K : Any, V : Any>(
 
     override fun putAll(entries: Map<K, V>, ttl: Duration) {
         if (entries.isNotEmpty()) {
-            val clamped = ttls.perCall(ttl)
-            runSync { putAllWithTtl(entries) { _, _ -> clamped } }
+            runSync { putAllWithPerCallTtl(entries, ttl) }
         }
     }
 
@@ -129,11 +128,11 @@ internal class CacheEngine<K : Any, V : Any>(
             resolveAllAsync(keys, lookups)
 
         override fun put(key: K, value: V): CompletableFuture<Void?> = runAsyncCommand {
-            putWithTtl(key, value, ttls.putTtl(key, value))
+            putWithTtl(key, value) { ttls.putTtl(key, value) }
         }
 
         override fun put(key: K, value: V, ttl: Duration): CompletableFuture<Void?> = runAsyncCommand {
-            putWithTtl(key, value, ttls.perCall(ttl))
+            putWithTtl(key, value) { ttls.perCall(ttl) }
         }
 
         override fun putAll(entries: Map<K, V>): CompletableFuture<Void?> = runAsyncCommand {
@@ -141,8 +140,7 @@ internal class CacheEngine<K : Any, V : Any>(
         }
 
         override fun putAll(entries: Map<K, V>, ttl: Duration): CompletableFuture<Void?> = runAsyncCommand {
-            val clamped = ttls.perCall(ttl)
-            putAllWithTtl(entries) { _, _ -> clamped }
+            putAllWithPerCallTtl(entries, ttl)
         }
 
         override fun invalidate(key: K): CompletableFuture<Void?> = runAsyncCommand {
@@ -177,17 +175,17 @@ internal class CacheEngine<K : Any, V : Any>(
             return entryWithSuspending(key, loader, loaderAnswer)
         }
 
-        override suspend fun put(key: K, value: V) = runSuspending { putWithTtl(key, value, ttls.putTtl(key, value)) }
+        override suspend fun put(key: K, value: V) =
+            runSuspending { putWithTtl(key, value) { ttls.putTtl(key, value) } }
 
         override suspend fun put(key: K, value: V, ttl: Duration) = runSuspending {
-            putWithTtl(key, value, ttls.perCall(ttl))
+            putWithTtl(key, value) { ttls.perCall(ttl) }
         }
 
         override suspend fun putAll(entries: Map<K, V>) = runSuspending { putAllWithTtl(entries, ttls::putTtl) }
 
         override suspend fun putAll(entries: Map<K, V>, ttl: Duration) = runSuspending {
-            val clamped = ttls.perCall(ttl)
-            putAllWithTtl(entries) { _, _ -> clamped }
+            putAllWithPerCallTtl(entries, ttl)
         }
 
         override suspend fun invalidate(key: K) = runSuspending { invalidateStorageKeys(listOf(storageKey(key))) }

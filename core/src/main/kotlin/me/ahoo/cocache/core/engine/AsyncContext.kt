@@ -22,6 +22,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.future.future
 import kotlinx.coroutines.job
 import me.ahoo.cocache.core.CacheRuntime
@@ -83,8 +84,15 @@ internal class AsyncContext(
             return CompletableFuture.failedFuture(closedError())
         }
         val result = CompletableFuture<T>()
-        // 第一次挂起之前的部分在调用方线程上执行，它是作用域中的协程：其中（如数据源里）关闭运行时不等待自己（#892）
-        val started = inScope { scope.future(elements + ExecutionMode.ASYNC, CoroutineStart.UNDISPATCHED, block) }
+        // 第一次挂起之前的部分在调用方线程上执行，它是作用域中的协程：其中（如数据源里）关闭运行时不等待自己（#892）。
+        // 进入协程体之后立刻检查 ensureActive：若 close() 在上面的 closed 检查与 scope.future 挂载子 Job 之间取消了作用域，
+        // UNDISPATCHED 仍会同步执行到这里，此时直接以取消退出，不再进入不可取消的 L1 写入或读取
+        val started = inScope {
+            scope.future(elements + ExecutionMode.ASYNC, CoroutineStart.UNDISPATCHED) {
+                ensureActive()
+                block()
+            }
+        }
         started.whenComplete { value, error ->
             if (error == null) result.complete(value) else result.completeExceptionally(userError(error))
         }

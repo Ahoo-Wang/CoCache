@@ -54,6 +54,10 @@ class StoreLincheckTest {
     fun get(@Param(name = "key") key: Int): Int = engine[key.toString()]?.toInt() ?: ABSENT
 
     @Operation
+    fun getAll(@Param(name = "key") key: Int): Int =
+        engine.getAll(listOf(key.toString(), STATIC.toString()))[key.toString()]?.toInt() ?: ABSENT
+
+    @Operation
     fun put(
         @Param(
             name = "key"
@@ -105,6 +109,16 @@ class StoreLincheckTest {
                 thread { actor(StoreLincheckTest::get, 0) }
             }
         }
+        .addCustomScenario {
+            initial { actor(StoreLincheckTest::put, 0, 1) }
+            parallel {
+                thread {
+                    actor(StoreLincheckTest::put, 0, 2)
+                    actor(StoreLincheckTest::get, 0)
+                }
+                thread { actor(StoreLincheckTest::getAll, 0) }
+            }
+        }
         .check(this::class)
 
     /**
@@ -114,6 +128,8 @@ class StoreLincheckTest {
         private val values = IntArray(KEYS) { ABSENT }
 
         fun get(key: Int): Int = values[key]
+
+        fun getAll(key: Int): Int = values[key]
 
         fun put(key: Int, value: Int) {
             values[key] = value
@@ -152,6 +168,7 @@ class StoreLincheckTest {
 
     private companion object {
         const val KEYS = 2
+        const val STATIC = KEYS
         const val ABSENT = -1
         val ITERATIONS = LincheckSupport.budget(full = 5, ci = 1)
         val INVOCATIONS = LincheckSupport.budget(full = 300, ci = 100)

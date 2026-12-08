@@ -105,11 +105,12 @@ internal class ConditionalWrites<K : Any, V : Any>(private val engine: CoherentE
      * 与 [CoherentEngine.putWithTtl] 相同的写入顺序（戳、L2 淘汰在 L1 前后各一次）；冲突与拒绝不修改 L1。非原子广播的后端上拒绝不广播，
      * 冲突只在可能是重放时广播（[conditionalChanged]）。
      */
-    suspend fun putIfMatch(key: K, expected: Digest?, value: V, ttl: Duration?): ConditionalPut {
+    suspend fun putIfMatch(key: K, expected: Digest?, value: V, ttlOf: () -> Duration?): ConditionalPut {
+        engine.requireWritable()
         val conditional = engine.requireConditional("putIfMatch")
         val storageKey = engine.storageKey(key)
         val envelope = engine.content.encode(value)
-        val bounded = ttl?.boundedTtl()
+        val bounded = ttlOf()?.boundedTtl()
         var outcome: L1ConditionalWrite? = null
         engine.write(
             listOf(storageKey),
