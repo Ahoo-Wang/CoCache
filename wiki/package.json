@@ -10,7 +10,7 @@
     "fix:mermaid": "node scripts/fix-mermaid.mjs",
     "check:mermaid": "node scripts/check-mermaid.mjs"
   },
-  "packageManager": "pnpm@12.26.0",
+  "packageManager": "pnpm@12.29.0",
   "devDependencies": {
     "mermaid": "^12.4.1",
     "svg-pan-zoom": "^3.6.2",
