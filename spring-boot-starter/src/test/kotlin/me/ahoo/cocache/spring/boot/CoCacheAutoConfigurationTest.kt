@@ -739,14 +739,19 @@ class CoCacheAutoConfigurationTest {
                 requireNotNull(runtime.policy("user")).ttl.assert().isEqualTo(Duration.ofSeconds(45))
                 requireNotNull(runtime.policy("profile")).ttl.assert().isEqualTo(Duration.ofSeconds(46))
             }
-        // 精确匹配优先，返回配置中的名称
-        val properties = bind("cocache.caches[user].ttl" to "1s", "cocache.caches[USER].ttl" to "2s")
+        // 精确与忽略大小写查找均返回配置中的名称；只差大小写的重名键在绑定时即报错
+        val properties = bind("cocache.caches[USER].ttl" to "2s")
         requireNotNull(properties.cacheProperties("USER")).let { (name, entry) ->
             name.assert().isEqualTo("USER")
             entry.ttl.assert().isEqualTo("2s")
         }
-        requireNotNull(properties.cacheProperties("User")).first.assert().isIn("user", "USER")
+        requireNotNull(properties.cacheProperties("User")).let { (name, entry) ->
+            name.assert().isEqualTo("USER")
+            entry.ttl.assert().isEqualTo("2s")
+        }
         properties.cacheProperties("other").assert().isNull()
+        runCatching { bind("cocache.caches[user].ttl" to "1s", "cocache.caches[USER].ttl" to "2s") }
+            .exceptionOrNull().assert().isNotNull().hasStackTraceContaining("differ only in case")
     }
 
     @Test

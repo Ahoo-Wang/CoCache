@@ -724,4 +724,82 @@ class StoreEvictionCheckTest {
                 assertThat(context).hasNotFailed()
             }
     }
+
+    /**
+     * 缺陷复现：`check(spec)` 期间抛出非 `IllegalStateException` 的异常（如后端意外抛出 `RuntimeException`）时，
+     * 也必须把缓存名从 `checkedOnCreation` 中移除，否则后续直接经 `runtime.create` 创建同名权威缓存会被静默跳过告警。
+     */
+    @Test
+    fun unexpectedFailureDuringCheckCleansUpCheckedOnCreation() {
+        val backend = EvictingBackend()
+        CacheRuntime.builder().backend(backend).build().use { runtime ->
+            val check = StoreEvictionCheck(runtime, CoCacheProperties.EvictionCheck.WARN, null) { emptyMap() }
+            check.afterSingletonsInstantiated()
+            val redis = requireNotNull(backend.unwrap(RedisBackend::class.java))
+            every { redis.readMaxmemoryPolicies() } throws RuntimeException("unexpected boom")
+            failure { check.check(storeSpec<String, String>("boom") { codec = StringCodec }) }
+                .assert().isInstanceOf(RuntimeException::class.java).hasMessageContaining("unexpected boom")
+
+            every { redis.readMaxmemoryPolicies() } returns mapOf("redis" to "allkeys-lru")
+            warnings { runtime.create(storeSpec<String, String>("boom") { codec = StringCodec }) }
+                .single().assert().contains("[boom]").contains("allkeys-lru")
+        }
+    }
+
+    @CoCache(name = "LazyCodecStore", codec = "lazyOnlyCodec", ttl = 300)
+    interface LazyCodecStore : Store<String, String>
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableCoCache(caches = [LazyCodecStore::class])
+    class LazyCodecConfig {
+        val codecCreated = java.util.concurrent.atomic.AtomicInteger(0)
+
+        @Bean(destroyMethod = "close")
+        fun backend(): CoherenceBackend = InMemoryBackend()
+
+        @Bean
+        @org.springframework.context.annotation.Lazy
+        fun lazyOnlyCodec(): me.ahoo.cocache.api.Codec<String> {
+            codecCreated.incrementAndGet()
+            return StringCodec
+        }
+
+        @Bean
+        fun matchingLoader(): me.ahoo.cocache.api.CacheLoader<String, String> =
+            me.ahoo.cocache.api.CacheLoader { it }
+    }
+
+    /**
+     * 缺陷复现：启动时 `declaredStores()` 解析延迟权威缓存的 `ttl` 时，不应提前实例化它的 `@Lazy` 编解码器，
+     * 也不应触发 `requireNoSource` 重复告警（仅在真正创建该缓存时告警一次）。
+     */
+    @Test
+    fun declaredStoresDoesNotEagerlyInstantiateLazyCodecOrDoubleWarn() {
+        runner.withUserConfiguration(LazyCodecConfig::class.java)
+            .withInitializer { context ->
+                context.addBeanFactoryPostProcessor { factory ->
+                    factory.getBeanDefinition("LazyCodecStore").isLazyInit = true
+                }
+            }
+            .run { context ->
+                assertThat(context).hasNotFailed()
+                val config = context.getBean(LazyCodecConfig::class.java)
+                val runtime = context.getBean(CacheRuntime::class.java)
+                val factoryLogger = LoggerFactory.getLogger(AnnotatedCacheFactory::class.java) as Logger
+                val appender = ListAppender<ILoggingEvent>().apply { start() }
+                factoryLogger.addAppender(appender)
+                try {
+                    StoreEvictionCheck.declaredStores(runtime, context.beanFactory).assert()
+                        .isEqualTo(mapOf("LazyCodecStore" to Duration.ofSeconds(300)))
+                    config.codecCreated.get().assert().isZero()
+                    appender.list.filter { it.level == Level.WARN }.assert().isEmpty()
+
+                    context.getBean(LazyCodecStore::class.java)
+                    config.codecCreated.get().assert().isEqualTo(1)
+                    appender.list.filter { it.level == Level.WARN }.assert().hasSize(1)
+                } finally {
+                    factoryLogger.detachAppender(appender)
+                }
+            }
+    }
 }

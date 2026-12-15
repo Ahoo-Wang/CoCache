@@ -111,11 +111,12 @@ class DegradingCacheErrorHandlerTest {
     }
 
     @Test
-    fun debugLevelLogsTheStackTrace() {
+    fun debugLevelLogsTheStackTraceAtWarnLevel() {
         val logs = captureLogs(Level.DEBUG) { handler.handleCacheGetError(failure, cocache, "k") }
-        val debug = logs.single { it.level == Level.DEBUG }
-        debug.throwableProxy?.message.assert().isEqualTo("remote down")
-        logs.none { it.level == Level.WARN }.assert().isTrue()
+        val warning = logs.single { it.level == Level.WARN }
+        warning.formattedMessage.assert().contains("Cache[user]", "read failed")
+        warning.throwableProxy?.message.assert().isEqualTo("remote down")
+        logs.assert().hasSize(1)
     }
 
     private fun captureLogs(level: Level = Level.INFO, block: () -> Unit): List<ILoggingEvent> {

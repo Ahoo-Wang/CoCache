@@ -151,6 +151,53 @@ class PerCacheWindowRepairTest {
     }
 
     /**
+     * 缺陷复现：按缓存设定了与冲突不等式无关的字段（如 `caches.[held].ttl=10m`）不应阻止全局应急覆盖
+     * `overrides.cache.local-max-age=20s` 夹紧 `refresh-window`；反之亦然（`caches.[held].local-max-age=10m`
+     * 相对 `overrides.cache.ttl=40s`）。同时，两个不等式同时违背且其一由 `caches.[held]` 引起时仍必须启动失败。
+     */
+    @Test
+    fun unrelatedPerCacheFieldsDoNotBlockGlobalClamping() {
+        runner(
+            listOf("cocache.caches.held.ttl=10m", "cocache.overrides.cache.local-max-age=20s"),
+            customized = false
+        ).run { context ->
+            context.getBean(CoCacheFactory::class.java).create(spec())
+            val runtime = context.getBean(CacheRuntime::class.java)
+            requireNotNull(runtime.policy("held")).refreshWindow.assert().isNull()
+            requireNotNull(requireNotNull(runtime.admin("held")).policyReport).entries
+                .first { it.field == "refresh-window" }.source.assert()
+                .isEqualTo(me.ahoo.cocache.core.PolicyReport.Source.CLAMPED)
+        }
+        runner(
+            listOf("cocache.caches.held.local-max-age=10m", "cocache.overrides.cache.ttl=40s"),
+            customized = false
+        ).run { context ->
+            context.getBean(CoCacheFactory::class.java).create(spec())
+            val runtime = context.getBean(CacheRuntime::class.java)
+            requireNotNull(runtime.policy("held")).refreshWindow.assert().isNull()
+            requireNotNull(requireNotNull(runtime.admin("held")).policyReport).entries
+                .first { it.field == "refresh-window" }.source.assert()
+                .isEqualTo(me.ahoo.cocache.core.PolicyReport.Source.CLAMPED)
+        }
+        // 无关的 defaults.cache.ttl 不能掩盖 caches.[held].local-max-age 引起的冲突
+        runner(
+            listOf("cocache.defaults.cache.ttl=10m", "cocache.caches.held.local-max-age=20s"),
+            customized = false
+        ).run { context ->
+            runCatching { context.getBean(CoCacheFactory::class.java).create(spec()) }.exceptionOrNull()
+                .assert().isInstanceOf(IllegalArgumentException::class.java)
+        }
+        // 两条不等式同时违背，其中一条由 caches.[held].ttl 引起：不夹紧，启动失败
+        runner(
+            listOf("cocache.caches.held.ttl=40s", "cocache.overrides.cache.local-max-age=20s"),
+            customized = false
+        ).run { context ->
+            runCatching { context.getBean(CoCacheFactory::class.java).create(spec()) }.exceptionOrNull()
+                .assert().isInstanceOf(IllegalArgumentException::class.java)
+        }
+    }
+
+    /**
      * 把窗口改为 10 s 的定制器。
      */
     @Configuration(proxyBeanMethods = false)

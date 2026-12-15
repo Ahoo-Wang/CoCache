@@ -91,39 +91,36 @@ class StoreEvictionCheck internal constructor(
     private val checkedOnCreation: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /**
+     * 最近一次检查的快照：结论、时刻、各主节点策略、读不到策略的原因与所依据的权威缓存作为一个不可变整体原子发布，
+     * 避免并发的 [current]、[recheck]、[check]、[created] 读到撕裂状态。
+     */
+    private data class Snapshot(
+        val verdict: StoreEvictionRisk.Verdict? = null,
+        val checkedAt: Instant? = null,
+        val policies: Map<String, String>? = null,
+        val policiesRead: Boolean = false,
+        val readFailure: ReadFailure? = null,
+        val assessed: Map<String, Duration?> = emptyMap(),
+    )
+
+    private data class ReadResult(val policies: Map<String, String>?, val failure: ReadFailure?)
+
+    @Volatile
+    private var state = Snapshot()
+
+    private val stateLock = Any()
+
+    /**
      * 最近一次检查的结论；尚未检查时为 `null`。
      */
-    @Volatile
-    var verdict: StoreEvictionRisk.Verdict? = null
-        private set
+    val verdict: StoreEvictionRisk.Verdict?
+        get() = state.verdict
 
     /**
      * 最近一次检查的时刻；尚未检查时为 `null`。
      */
-    @Volatile
-    var checkedAt: Instant? = null
-        private set
-
-    /**
-     * 最近一次读到的各主节点策略（读不到时为 `null`）与是否读过：[current] 据此重新判断，不访问 Redis。
-     */
-    @Volatile
-    private var policies: Map<String, String>? = null
-
-    @Volatile
-    private var policiesRead = false
-
-    /**
-     * 最近一次读不到策略的原因（读到时为 `null`）：失败的信息据此说出真实原因。
-     */
-    @Volatile
-    private var readFailure: ReadFailure? = null
-
-    /**
-     * 最近一次结论所依据的权威缓存：缓存名 → 有限的寿命（`null` 为不会过期）。
-     */
-    @Volatile
-    private var assessed: Map<String, Duration?> = emptyMap()
+    val checkedAt: Instant?
+        get() = state.checkedAt
 
     init {
         try {
@@ -137,9 +134,10 @@ class StoreEvictionCheck internal constructor(
     override fun afterSingletonsInstantiated() {
         val backend = redisBackend()
         if (backend == null) {
-            record(StoreEvictionRisk.NotApplicable)
+            commit(StoreEvictionRisk.NotApplicable, emptyMap(), null)
         } else {
-            enforce(record(assess(backend, stores(), STARTUP_ATTEMPTS)))
+            val (result, readResult) = assess(backend, stores(), STARTUP_ATTEMPTS)
+            enforce(result, readResult?.failure)
         }
         started = true
         if (backend != null) {
@@ -151,6 +149,7 @@ class StoreEvictionCheck internal constructor(
      * 启动之后经 starter 的装配层创建的权威缓存 [spec]（[CacheAssembler] 在分层之后、创建之前调用）：按同一规则检查这一个缓存，
      * 致命时抛出 [IllegalStateException]，创建随之失败。启动之前的创建由启动检查覆盖，这里什么也不做。
      */
+    @Suppress("TooGenericExceptionCaught")
     fun check(spec: Spec<*, *>) {
         if (!started || !ApiTypes.authoritative(ApiTypes.of(spec))) {
             return
@@ -158,11 +157,18 @@ class StoreEvictionCheck internal constructor(
         val backend = redisBackend() ?: return
         checkedOnCreation += spec.name
         try {
-            enforce(evaluateCreation(backend, spec.name, spec.policy.ttl, STARTUP_ATTEMPTS, stopping = true))
-        } catch (e: IllegalStateException) {
-            // 创建随之失败，不会有创建监听来取走它
+            val (result, readResult) = evaluateCreation(
+                backend,
+                spec.name,
+                spec.policy.ttl,
+                STARTUP_ATTEMPTS,
+                stopping = true
+            )
+            enforce(result, readResult?.failure)
+        } catch (t: Throwable) {
+            // 创建随之失败，不会有创建监听来取走它（非 IllegalStateException 的异常也不能泄漏）
             checkedOnCreation -= spec.name
-            throw e
+            throw t
         }
     }
 
@@ -175,16 +181,17 @@ class StoreEvictionCheck internal constructor(
             return
         }
         val backend = redisBackend() ?: return
-        val risk = evaluateCreation(
+        val (result, readResult) = evaluateCreation(
             backend,
             admin.name,
             runtime.policy(admin.name)?.ttl,
             1,
             stopping = false
-        ) as? StoreEvictionRisk.Risk ?: return
+        )
+        val risk = result as? StoreEvictionRisk.Risk ?: return
         log.warn(
-            "${messageOf(risk)} The cache was not created through the starter's CoCacheFactory (but directly through " +
-                "CacheRuntime.create or a library's own CoCacheFactory), so this can't stop it."
+            "${messageOf(risk, readResult?.failure)} The cache was not created through the starter's CoCacheFactory " +
+                "(but directly through CacheRuntime.create or a library's own CoCacheFactory), so this can't stop it."
         )
     }
 
@@ -196,19 +203,33 @@ class StoreEvictionCheck internal constructor(
      * 计入了上一次结论，这里的变化只来自新的按条目寿命，有风险就是新的风险。这样的权威缓存不必等下一次创建或周期重读才被计入。尚未读过策略（后端不是 Redis，或还没有权威缓存）时返回 [verdict]。
      */
     fun current(): StoreEvictionRisk.Verdict? {
-        if (!policiesRead) {
-            return verdict
+        val snap = state
+        if (!snap.policiesRead) {
+            return snap.verdict
         }
-        val stores = assessed + StoreEvictionRisk.authoritativeStores(runtime)
-        if (stores == assessed) {
-            return verdict
+        val currentStores = StoreEvictionRisk.authoritativeStores(runtime)
+        if (snap.assessed + currentStores == snap.assessed) {
+            return snap.verdict
         }
-        assessed = stores
-        val current = record(StoreEvictionRisk.assess(stores, riskMode, assumedPolicy) { policies })
-        if (current is StoreEvictionRisk.Risk) {
-            log.warn(messageOf(current))
+        val (updated, warning) = synchronized(stateLock) {
+            val latest = state
+            if (!latest.policiesRead) {
+                return@synchronized latest.verdict to null
+            }
+            val merged = latest.assessed + currentStores
+            if (merged == latest.assessed) {
+                return@synchronized latest.verdict to null
+            }
+            val result = StoreEvictionRisk.assess(merged, riskMode, assumedPolicy) { latest.policies }
+            state = latest.copy(
+                verdict = result,
+                checkedAt = Instant.now(),
+                assessed = merged,
+            )
+            result to (result as? StoreEvictionRisk.Risk)?.let { messageOf(it, latest.readFailure) }
         }
-        return current
+        warning?.let { log.warn(it) }
+        return updated
     }
 
     /**
@@ -218,21 +239,25 @@ class StoreEvictionCheck internal constructor(
         backend: RedisBackend,
         stores: Map<String, Duration?>,
         attempts: Int
-    ): StoreEvictionRisk.Verdict {
-        assessed = stores
-        return StoreEvictionRisk.assess(stores, riskMode, assumedPolicy) { read(backend, attempts) }
+    ): Pair<StoreEvictionRisk.Verdict, ReadResult?> {
+        var readResult: ReadResult? = null
+        val result = StoreEvictionRisk.assess(stores, riskMode, assumedPolicy) {
+            read(backend, attempts).also { readResult = it }.policies
+        }
+        commit(result, stores, readResult)
+        return result to readResult
     }
 
     /**
-     * 读各主节点的策略：暂时的失败（[transient]）至多读 [attempts] 次，其余失败不重试。读不到时返回 `null` 并记下原因（[readFailure]）。
+     * 读各主节点的策略：暂时的失败（[transient]）至多读 [attempts] 次，其余失败不重试。读不到时返回 `null` 与原因（[ReadResult]）。
      */
-    private fun read(backend: RedisBackend, attempts: Int): Map<String, String>? {
+    private fun read(backend: RedisBackend, attempts: Int): ReadResult {
         var attempt = 0
         var failure: RuntimeException
         while (true) {
             attempt++
             try {
-                return remember(backend.readMaxmemoryPolicies(), null)
+                return ReadResult(backend.readMaxmemoryPolicies(), null)
             } catch (e: RedisException) {
                 failure = e
             } catch (e: L1RejectedException) {
@@ -249,14 +274,24 @@ class StoreEvictionCheck internal constructor(
                 break
             }
         }
-        return remember(null, ReadFailure(failure, attempt))
+        return ReadResult(null, ReadFailure(failure, attempt))
     }
 
-    private fun remember(read: Map<String, String>?, failure: ReadFailure?): Map<String, String>? {
-        policies = read
-        readFailure = failure
-        policiesRead = true
-        return read
+    private fun commit(
+        result: StoreEvictionRisk.Verdict,
+        stores: Map<String, Duration?>,
+        readResult: ReadResult?,
+    ): StoreEvictionRisk.Verdict = synchronized(stateLock) {
+        val current = state
+        state = Snapshot(
+            verdict = result,
+            checkedAt = Instant.now(),
+            policies = if (readResult != null) readResult.policies else current.policies,
+            policiesRead = current.policiesRead || readResult != null,
+            readFailure = if (readResult != null) readResult.failure else current.readFailure,
+            assessed = stores,
+        )
+        result
     }
 
     /**
@@ -269,31 +304,26 @@ class StoreEvictionCheck internal constructor(
         ttl: Duration?,
         attempts: Int,
         stopping: Boolean,
-    ): StoreEvictionRisk.Verdict {
-        val read by lazy(LazyThreadSafetyMode.NONE) { read(backend, attempts) }
-        val single = StoreEvictionRisk.assess(mapOf(name to ttl), riskMode, assumedPolicy) { read }
+    ): Pair<StoreEvictionRisk.Verdict, ReadResult?> {
+        var fetched: ReadResult? = null
+        val read by lazy(LazyThreadSafetyMode.NONE) { read(backend, attempts).also { fetched = it } }
+        val single = StoreEvictionRisk.assess(mapOf(name to ttl), riskMode, assumedPolicy) { read.policies }
         val existing = StoreEvictionRisk.authoritativeStores(runtime)
         val all = if (stopping && single is StoreEvictionRisk.Risk && single.fatal) {
             existing
         } else {
             existing + (name to ttl)
         }
-        assessed = all
-        record(StoreEvictionRisk.assess(all, riskMode, assumedPolicy) { read })
-        return single
+        val snapshotVerdict = StoreEvictionRisk.assess(all, riskMode, assumedPolicy) { read.policies }
+        commit(snapshotVerdict, all, fetched)
+        return single to fetched
     }
 
-    private fun record(result: StoreEvictionRisk.Verdict): StoreEvictionRisk.Verdict {
-        verdict = result
-        checkedAt = Instant.now()
-        return result
-    }
-
-    private fun enforce(verdict: StoreEvictionRisk.Verdict) {
+    private fun enforce(verdict: StoreEvictionRisk.Verdict, failure: ReadFailure?) {
         val risk = verdict as? StoreEvictionRisk.Risk ?: return
-        val message = messageOf(risk)
+        val message = messageOf(risk, failure)
         if (risk.fatal) {
-            val cause = if (risk.kind == StoreEvictionRisk.Kind.UNREADABLE_POLICY) readFailure?.cause else null
+            val cause = if (risk.kind == StoreEvictionRisk.Kind.UNREADABLE_POLICY) failure?.cause else null
             throw IllegalStateException(message, cause)
         }
         log.warn(message)
@@ -315,18 +345,16 @@ class StoreEvictionCheck internal constructor(
      */
     @Suppress("TooGenericExceptionCaught")
     internal fun recheck() {
-        val previous = verdict
+        val previous = state.verdict
         try {
             val backend = redisBackend()
-            val current = record(
-                if (backend == null) {
-                    StoreEvictionRisk.NotApplicable
-                } else {
-                    assess(backend, StoreEvictionRisk.authoritativeStores(runtime), 1)
-                }
-            )
+            val (current, readResult) = if (backend == null) {
+                commit(StoreEvictionRisk.NotApplicable, emptyMap(), null) to null
+            } else {
+                assess(backend, StoreEvictionRisk.authoritativeStores(runtime), 1)
+            }
             if (current is StoreEvictionRisk.Risk && current != previous) {
-                log.warn(messageOf(current))
+                log.warn(messageOf(current, readResult?.failure))
             }
         } catch (e: Exception) {
             log.warn("Store eviction re-check failed - retry in $interval.", e)
@@ -340,8 +368,8 @@ class StoreEvictionCheck internal constructor(
     /**
      * 规则给出的消息，加上 starter 的配置项。
      */
-    private fun messageOf(risk: StoreEvictionRisk.Risk): String = when (risk.kind) {
-        StoreEvictionRisk.Kind.UNREADABLE_POLICY -> unreadableMessage(risk, readFailure)
+    private fun messageOf(risk: StoreEvictionRisk.Risk, failure: ReadFailure?): String = when (risk.kind) {
+        StoreEvictionRisk.Kind.UNREADABLE_POLICY -> unreadableMessage(risk, failure)
         StoreEvictionRisk.Kind.EVICTS_ANY_KEY -> risk.message
         StoreEvictionRisk.Kind.EVICTS_EXPIRING_KEYS -> "${risk.message} Or set $CHECK_PROPERTY=off to accept it."
     }
@@ -467,7 +495,8 @@ class StoreEvictionCheck internal constructor(
         }
 
         /**
-         * 尚未创建的声明的 spec：spec 声明就是它的 spec；接口式声明按接口推导（[AnnotatedCacheFactory.specOf]，不创建缓存）。
+         * 尚未创建的声明的 spec：spec 声明就是它的 spec；接口式声明按接口推导（[AnnotatedCacheFactory.evictionSpecOf]，
+         * 不创建缓存，也不提前实例化延迟缓存的编解码器或重复告警）。
          */
         private fun specOf(beanFactory: ConfigurableListableBeanFactory, entry: DeclaredCaches.Entry): Spec<*, *> {
             entry.spec?.let { return it }
@@ -477,7 +506,7 @@ class StoreEvictionCheck internal constructor(
                 AnnotatedCacheFactory::class.java,
                 entry.cacheName
             )
-                .specOf(type)
+                .evictionSpecOf(type)
         }
     }
 }

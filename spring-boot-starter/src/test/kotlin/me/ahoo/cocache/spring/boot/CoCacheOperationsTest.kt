@@ -530,6 +530,41 @@ class CoCacheOperationsTest {
     }
 
     /**
+     * 缺陷复现：误把完整 Redis 存储 key（含 `{keyPrefix}{namespace}:` 前缀）或含孤立 UTF-16 代理项的 key 传给端点时，
+     * `CacheAdmin` 抛出的 `IllegalArgumentException` 必须转为 `InvalidEndpointRequestException`（HTTP 400），而不是 HTTP 500。
+     */
+    @Test
+    fun invalidEncodedKeysReturnBadRequest() {
+        runner.withUserConfiguration(AuthoritativeConfig::class.java)
+            .withPropertyValues("management.endpoint.cocache.allow-purge=true")
+            .run { context ->
+                assertThat(context).hasNotFailed()
+                val endpoint = context.getBean(CoCacheEndpoint::class.java)
+                val fullStorageKey = arrayOf("cocache:user:u", "1")
+                val unpairedSurrogate = arrayOf("\uD800")
+                listOf(fullStorageKey, unpairedSurrogate).forEach { badKey ->
+                    runCatching { endpoint.inspect("user", badKey) }.exceptionOrNull()
+                        .assert().isInstanceOf(
+                            org.springframework.boot.actuate.endpoint.InvalidEndpointRequestException::class.java
+                        )
+                    runCatching { endpoint.invalidate("user", badKey) }.exceptionOrNull()
+                        .assert().isInstanceOf(
+                            org.springframework.boot.actuate.endpoint.InvalidEndpointRequestException::class.java
+                        )
+                    runCatching { endpoint.broadcast("user", badKey) }.exceptionOrNull()
+                        .assert().isInstanceOf(
+                            org.springframework.boot.actuate.endpoint.InvalidEndpointRequestException::class.java
+                        )
+                }
+                runCatching { endpoint.invalidate("vcache", arrayOf("cocache:vcache:k"), purge = true) }
+                    .exceptionOrNull()
+                    .assert().isInstanceOf(
+                        org.springframework.boot.actuate.endpoint.InvalidEndpointRequestException::class.java
+                    )
+            }
+    }
+
+    /**
      * 只经 JMX 暴露时不注册 web 扩展：端点本身照常工作。
      */
     @Test

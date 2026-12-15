@@ -38,6 +38,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnClass
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.boot.context.properties.EnableConfigurationProperties
+import org.springframework.boot.context.properties.bind.Binder
 import org.springframework.boot.data.redis.autoconfigure.DataRedisConnectionDetails
 import org.springframework.boot.data.redis.autoconfigure.DataRedisProperties
 import org.springframework.context.annotation.Bean
@@ -141,7 +142,9 @@ class CoCacheAutoConfiguration {
         customizers: ObjectProvider<CacheRuntimeBuilderCustomizer>,
     ): CacheRuntime {
         val builder = CacheRuntime.builder().backend(backend)
-            .recordLocalHits(environment.getProperty(LOCAL_HITS_PROPERTY, Boolean::class.java, false))
+            .recordLocalHits(
+                Binder.get(environment).bind(LOCAL_HITS_PROPERTY, Boolean::class.java).orElse(false) == true
+            )
         clock.ifUnique?.let { builder.clock(it) }
         loadObserver.ifUnique?.let { builder.loadObserver(it) }
         fillObserver.ifUnique?.let { builder.fillObserver(it) }
@@ -236,9 +239,7 @@ class CoCacheAutoConfiguration {
         runtime,
         properties.redis.storeEvictionCheck,
         properties.redis.assumeMaxmemoryPolicy,
-        properties.redis.storeEvictionCheckInterval?.let {
-            ConfigValues.positiveDuration("${CoCacheProperties.PREFIX}.redis.store-eviction-check-interval", it)
-        },
+        properties.redis.storeEvictionCheckIntervalDuration,
     ) { StoreEvictionCheck.declaredStores(runtime, beanFactory) }
 
     /**

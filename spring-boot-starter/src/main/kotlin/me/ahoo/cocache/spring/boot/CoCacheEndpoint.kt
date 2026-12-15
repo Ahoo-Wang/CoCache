@@ -73,7 +73,8 @@ class CoCacheEndpoint @JvmOverloads constructor(
         @Selector name: String,
         @Selector(match = Selector.Match.ALL_REMAINING) key: Array<String>
     ): KeyInspection? {
-        return runtime.admin(name)?.inspect(encodedKeyOf(key))
+        val admin = runtime.admin(name) ?: return null
+        return badKeyAsInvalidRequest { admin.inspect(encodedKeyOf(key)) }
     }
 
     /**
@@ -102,7 +103,7 @@ class CoCacheEndpoint @JvmOverloads constructor(
                 throw InvalidEndpointRequestException(reason, reason)
             }
             requireAllowed(switches.allowPurge, name, CacheAdmin.KeyDeletion.PURGE, "allow-purge")
-            admin.purgeEncoded(encodedKey)
+            badKeyAsInvalidRequest { admin.purgeEncoded(encodedKey) }
             return InvalidationReport(name, encodedKey, CacheAdmin.KeyDeletion.PURGE)
         }
         when (admin.keyDeletion) {
@@ -116,7 +117,7 @@ class CoCacheEndpoint @JvmOverloads constructor(
             )
             CacheAdmin.KeyDeletion.INVALIDATE, CacheAdmin.KeyDeletion.EVICT -> Unit
         }
-        admin.invalidateEncoded(encodedKey)
+        badKeyAsInvalidRequest { admin.invalidateEncoded(encodedKey) }
         return InvalidationReport(name, encodedKey, admin.keyDeletion)
     }
 
@@ -134,7 +135,7 @@ class CoCacheEndpoint @JvmOverloads constructor(
         val admin = runtime.admin(name) ?: return null
         requireWritable(admin)
         val encodedKey = encodedKeyOf(key)
-        admin.broadcastEncoded(encodedKey)
+        badKeyAsInvalidRequest { admin.broadcastEncoded(encodedKey) }
         return BroadcastReport(name, encodedKey)
     }
 
@@ -185,6 +186,16 @@ class CoCacheEndpoint @JvmOverloads constructor(
             throw InvalidEndpointRequestException("Key must not be empty.", "Key must not be empty.")
         }
         return key
+    }
+
+    /**
+     * [CacheAdmin] 对编码后的 key 的校验失败（如误把完整 Redis key 当作业务 key、或含孤立 UTF-16 代理项）按非法请求（HTTP 400）拒绝。
+     */
+    private inline fun <T> badKeyAsInvalidRequest(block: () -> T): T = try {
+        block()
+    } catch (e: IllegalArgumentException) {
+        val reason = e.message ?: "Invalid key."
+        throw InvalidEndpointRequestException(reason, reason, e)
     }
 
     /**

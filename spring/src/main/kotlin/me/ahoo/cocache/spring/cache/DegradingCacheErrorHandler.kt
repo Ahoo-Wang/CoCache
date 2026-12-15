@@ -32,7 +32,7 @@ import org.springframework.cache.Cache as SpringCache
  * 与清空失败。失效失败不放行：`invalidate-failure: retry` 时它们不会抛出（进入重试队列），配置为 `throw` 即要求调用方看到失败。
  *
  * 识别 CoCache 的缓存按 `nativeCache` 是 CoCache 的 [Cache]，因此同样识别包装了 [CoCacheSpringCache] 的装饰器。
- * 告警不带堆栈（L1 故障期间每次调用一条），堆栈在 DEBUG 级别输出；不记录 key。
+ * 总是按 WARN 级别记录（L1 故障期间每次调用一条），默认不带堆栈，开启 DEBUG 级别时附加堆栈；不记录 key。
  */
 class DegradingCacheErrorHandler @JvmOverloads constructor(
     val delegate: CacheErrorHandler = SimpleCacheErrorHandler(),
@@ -67,7 +67,7 @@ class DegradingCacheErrorHandler @JvmOverloads constructor(
     private fun degrade(exception: RuntimeException, cache: SpringCache, outcome: String) {
         val message = "Cache[${cache.name}]: $outcome"
         if (log.isDebugEnabled) {
-            log.debug("$message.", exception)
+            log.warn("$message.", exception)
         } else {
             log.warn("$message: $exception")
         }
