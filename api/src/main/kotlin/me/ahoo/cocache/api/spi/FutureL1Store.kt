@@ -29,7 +29,7 @@ import java.util.concurrent.ExecutionException
  * - 每个操作都必须自己限时，不得返回永不完成的 future。调用方从不取消返回的 future。
  * - 实现自己取消的 future（如用 `cancel` 实现超时）与同步抛出的 `CancellationException` 按 L1 故障（结果未知）处理，
  *   不是调用方的取消：调用方得到以原取消异常为 cause 的 [IllegalStateException]。
- * - 不得返回 `null`；结果类型非空的 future 也不得以 `null` 完成（`Void` 与集合写入的 `Integer` 除外）。
+ * - 不得返回 `null`；结果类型非空的 future 也不得以 `null` 完成（`Void` 除外）。
  * - 能力访问器同 [L1Store]：不支持时返回 `null`，同一个存储每次返回同样的结果。
  *
  * 它是接口而不是 [L1Store] 的基类：Kotlin 不允许同名的挂起与非挂起重载，基类只能把方法改名（如 `readAsync`），

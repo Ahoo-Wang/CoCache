@@ -158,12 +158,15 @@ internal class Event(
  * - [scriptEvents] 为 `true` 时，失效事件不再同步投递，而是排队，由测试按任意顺序投递、重复或丢失（丢失之后补一个订阅重建事件，
  *   与 Redis 后端以心跳与重新订阅发现丢失一致）。
  *
- * 能力面上的操作（条件读写、按版本写入、集合）不排队，就地转给被包装的存储，以已完成的 future 返回。
+ * 能力面上的操作（条件读写、集合；以及默认未开启 [scriptVersioned] 时的按版本写入）不排队，就地转给被包装的存储，
+ * 以已完成的 future 返回；[scriptVersioned] 为 `true` 时，`putIfNewer` 与 `evictKeepingVersion` 同样排队，
+ * 以便仿真覆盖按版本写入的乱序、故障、超时与崩溃。
  */
 internal class ScriptedBackend(
     private val delegate: InMemoryBackend,
     private val ledger: Ledger,
     private val scriptEvents: Boolean = false,
+    private val scriptVersioned: Boolean = false,
     private val tagger: (keys: List<String>, filled: Map<String, Long>) -> Any? = { _, _ -> null },
 ) {
     private val pending = ArrayList<Command<*>>()
@@ -305,7 +308,9 @@ internal class ScriptedBackend(
         private val storagePrefix: String,
     ) : FutureL1Store {
         private val conditional = store.conditional()?.let { PassingConditional(it) }
-        private val versioned = store.versioned()?.let { PassingVersioned(it) }
+        private val versioned = store.versioned()?.let {
+            if (scriptVersioned) ScriptedVersioned(it) else PassingVersioned(it)
+        }
         private val sets = store.sets()?.let { PassingSets(it) }
 
         override fun conditional(): FutureConditionalL1Store? = conditional
@@ -429,6 +434,31 @@ internal class ScriptedBackend(
                 now { store.invalidate(keys, frame) }
                 null
             }
+
+        private inner class ScriptedVersioned(private val surface: VersionedL1Store) : FutureVersionedL1Store {
+            override fun putIfNewer(
+                key: String,
+                envelope: Envelope,
+                version: Long,
+                ttl: Duration?,
+                frame: ByteArray
+            ): CompletableFuture<L1VersionedWrite> = command("putIfNewer $key@$version") {
+                filling(mapOf(key.removePrefix(storagePrefix) to version)) {
+                    now { surface.putIfNewer(key, envelope, version, ttl, frame) }
+                }
+            }
+
+            override fun evictKeepingVersion(
+                key: String,
+                ttl: Duration?,
+                frame: ByteArray
+            ): CompletableFuture<L1Eviction> = command("evictKeepingVersion $key") {
+                // evictKeepingVersion 只保留 L1 现有版本，不推进版本下限
+                filling(mapOf(key.removePrefix(storagePrefix) to 0L)) {
+                    now { surface.evictKeepingVersion(key, ttl, frame) }
+                }
+            }
+        }
     }
 
     private class PassingConditional(private val surface: ConditionalL1Store) : FutureConditionalL1Store {

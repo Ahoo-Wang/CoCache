@@ -13,6 +13,7 @@
 
 package me.ahoo.cocache.core.engine
 
+import me.ahoo.cocache.api.AsyncCacheLoader
 import me.ahoo.cocache.api.CacheLoader
 import me.ahoo.cocache.api.spi.CoherenceBackend
 import me.ahoo.cocache.api.spi.Envelope
@@ -42,7 +43,9 @@ import me.ahoo.test.asserts.assert
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Supplier
 
@@ -133,7 +136,8 @@ class SyncInterruptTest {
      */
     @Test
     fun anInterruptDuringALeaseGrantingReadReleasesTheLeaseAndSkipsTheLoader() {
-        val cache = cache()
+        val runtime = runtime()
+        val cache = cache(runtime)
         val caller = call("reader") { cache["k"] }
         awaitParked(caller, 1, "read issued")
         interrupt(caller)
@@ -145,16 +149,20 @@ class SyncInterruptTest {
 
         caller.join().assertInterrupted()
         loads.get().assert().isZero()
+        val metrics = requireNotNull(runtime.metrics(NAME))
+        metrics.loads.assert().isZero()
+        metrics.loadFailures.assert().isZero()
         ledger.unreturned().assert().isEmpty()
         leased("k").assert().isFalse()
     }
 
     /**
-     * 批量读取同样：取得的 lease 并发释放、全部完成之后才返回，批量 loader 不运行。
+     * 批量读取同样：取得的 lease 并发释放、全部完成之后才返回，批量 loader 不运行，也不记录幽灵回源指标。
      */
     @Test
     fun anInterruptDuringABatchReadReleasesEveryLease() {
-        val cache = cache()
+        val runtime = runtime()
+        val cache = cache(runtime)
         val caller = call("batch") { cache.getAll(listOf("a", "b")) }
         awaitParked(caller, 1, "readAll issued")
         interrupt(caller)
@@ -166,9 +174,116 @@ class SyncInterruptTest {
 
         caller.join().assertInterrupted()
         loads.get().assert().isZero()
+        val metrics = requireNotNull(runtime.metrics(NAME))
+        metrics.loads.assert().isZero()
+        metrics.loadFailures.assert().isZero()
         ledger.unreturned().assert().isEmpty()
         leased("a").assert().isFalse()
         leased("b").assert().isFalse()
+    }
+
+    /**
+     * 异步变体取得 lease 的读取在途时关闭运行时：作用域取消后不再调用 [LoadObserver] 或数据源，不计幽灵回源指标，并释放 lease。
+     */
+    @Test
+    fun runtimeCloseDuringAsyncLeaseReadSkipsObserverAndLoader() {
+        val observations = AtomicInteger()
+        val observer = object : LoadObserver {
+            override fun <T> observe(
+                cacheName: String,
+                operation: LoadOperation,
+                keyCount: Int,
+                block: Supplier<T>
+            ): T {
+                observations.incrementAndGet()
+                return block.get()
+            }
+        }
+        val runtime = CacheRuntime.builder()
+            .backend(backend.view(0))
+            .clock(clock)
+            .executor(Executor { it.run() })
+            .loadObserver(observer)
+            .closeTimeout(Duration.ZERO)
+            .build()
+            .also { runtimes += it }
+        val cache = runtime.create(
+            cacheSpec<String, String>(NAME) {
+                codec = StringCodec
+                asyncLoader = AsyncCacheLoader { key ->
+                    CompletableFuture.completedFuture("$key-${loads.incrementAndGet()}")
+                }
+                policy = CachePolicy(ttlJitter = Duration.ZERO, lease = LeasePolicy(wait = Duration.ZERO))
+            }
+        )
+
+        val future = cache.async().get("k")
+        awaitCondition("async read issued") { backend.pendingCount == 1 }
+        runtime.close()
+
+        resolve("read")
+        awaitCondition("release issued after close") { backend.pendingCount == 1 }
+        resolve("release")
+
+        awaitCondition("async read completed") { future.isDone }
+        future.isCompletedExceptionally.assert().isTrue()
+        observations.get().assert().isZero()
+        loads.get().assert().isZero()
+        val metrics = requireNotNull(runtime.metrics(NAME))
+        metrics.loads.assert().isZero()
+        metrics.loadFailures.assert().isZero()
+        ledger.unreturned().assert().isEmpty()
+        leased("k").assert().isFalse()
+    }
+
+    /**
+     * 异步提前刷新在途时关闭运行时且 L1 读失败：`refreshThrough` 经 `rethrowIfFatal` 立即中止，不再退回 `loadThrough` 发起第二次 L1 读取。
+     */
+    @Test
+    fun asyncRefreshReadFailureAfterRuntimeCloseAbortsWithoutFallbackRead() {
+        val runtime = CacheRuntime.builder()
+            .backend(backend.view(0))
+            .clock(clock)
+            .executor(Executor { it.run() })
+            .refreshExecutor(Executor { it.run() })
+            .closeTimeout(Duration.ZERO)
+            .build()
+            .also { runtimes += it }
+        val cache = runtime.create(
+            cacheSpec<String, String>(NAME) {
+                codec = StringCodec
+                asyncLoader = AsyncCacheLoader { key ->
+                    CompletableFuture.completedFuture("$key-${loads.incrementAndGet()}")
+                }
+                policy = CachePolicy(
+                    ttl = Duration.ofSeconds(10),
+                    ttlJitter = Duration.ZERO,
+                    localMaxAge = Duration.ofSeconds(8),
+                    refreshWindow = Duration.ofSeconds(5),
+                    lease = LeasePolicy(wait = Duration.ZERO)
+                )
+            }
+        )
+
+        // 先走完一次正常未命中回源填充
+        val initial = cache.async().get("k")
+        awaitCondition("initial read") { backend.pendingCount == 1 }
+        resolve("initial read")
+        awaitCondition("initial fill") { backend.pendingCount == 1 }
+        resolve("initial fill")
+        initial.join().assert().isEqualTo("k-1")
+        loads.get().assert().isEqualTo(1)
+
+        // 推进时钟进入刷新窗口，命中触发异步刷新
+        clock.advance(Duration.ofSeconds(6))
+        cache["k"].assert().isEqualTo("k-1")
+        awaitCondition("refresh read issued") { backend.pendingCount == 1 }
+
+        // 关闭运行时后让刷新读失败：refreshThrough 必须中止，不再发起 fallback read
+        runtime.close()
+        backend.resolveOldest(Outcome.FAIL).assert().isTrue()
+        backend.pendingCount.assert().isZero()
+        loads.get().assert().isEqualTo(1)
     }
 
     /**
