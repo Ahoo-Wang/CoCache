@@ -15,6 +15,12 @@ import io.gitlab.arturbosch.detekt.Detekt
 import io.gitlab.arturbosch.detekt.DetektPlugin
 import io.gitlab.arturbosch.detekt.extensions.DetektExtension
 import io.gitlab.arturbosch.detekt.report.ReportMergeTask
+import org.gradle.api.attributes.Bundling
+import org.gradle.api.attributes.Category
+import org.gradle.api.attributes.LibraryElements
+import org.gradle.api.attributes.Usage
+import org.gradle.api.attributes.java.TargetJvmEnvironment
+import org.gradle.api.attributes.java.TargetJvmVersion
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.jetbrains.dokka.gradle.DokkaPlugin
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
@@ -63,7 +69,10 @@ allprojects {
     configure<DetektExtension> {
         config.setFrom(files("${rootProject.rootDir}/config/detekt/detekt.yml"))
         buildUponDefaultConfig = true
-        autoCorrect = true
+        // CI 中关闭自动修复，避免静默改写工作区文件导致 SARIF 行号偏移或放过格式问题；本地默认开启，可通过 -PdetektAutoCorrect 覆盖
+        autoCorrect = providers.gradleProperty("detektAutoCorrect")
+            .map(String::toBoolean)
+            .getOrElse(providers.environmentVariable("CI").orNull.isNullOrBlank())
         basePath = rootDir.absolutePath
     }
     tasks.withType<Detekt>().configureEach {
@@ -89,6 +98,9 @@ configure(bomProjects) {
     }
 }
 
+val kotlinCoreLibrariesVersion = "2.2.21"
+val coroutinesFloor: String = libs.versions.kotlinx.coroutines.get()
+
 configure(libraryProjects) {
     apply<DokkaPlugin>()
     apply<JacocoPlugin>()
@@ -110,7 +122,7 @@ configure(libraryProjects) {
             languageVersion.set(JavaLanguageVersion.of(21))
         }
         // 与 apiVersion 一致：POM 中声明的 kotlin-stdlib 不高于用户的 Kotlin 编译器能读取的版本
-        coreLibrariesVersion = "2.2.21"
+        coreLibrariesVersion = kotlinCoreLibrariesVersion
     }
     tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile> {
         compilerOptions {
@@ -131,6 +143,80 @@ configure(libraryProjects) {
         }
         // fix logging missing code for JacocoPlugin
         jvmArgs = listOf("-Dlogback.configurationFile=${rootProject.rootDir}/config/logback.xml")
+    }
+    // 仅作用于构建期与测试期可解析类路径，不进入 apiElements / runtimeElements，避免把 cocache-dependencies 泄漏到发布的 POM 与 .module 中
+    val internalPlatform = configurations.create("internalPlatform") {
+        isCanBeConsumed = false
+        isCanBeResolved = false
+    }
+    val internalPlatformTargets = setOf(
+        "compileClasspath",
+        "runtimeClasspath",
+        "testCompileClasspath",
+        "testRuntimeClasspath",
+        "annotationProcessor",
+    )
+    configurations.matching { it.name in internalPlatformTargets }.configureEach {
+        extendsFrom(internalPlatform)
+    }
+    // 专用于 MavenPublication.versionMapping：从 cocache-dependencies 解析未声明版本的依赖，
+    // 同时保持 kotlin-stdlib（coreLibrariesVersion）与 kotlinx-coroutines（coroutinesFloor）不被 Boot 平台抬高
+    configurations.create("publicationClasspath") {
+        isCanBeConsumed = false
+        isCanBeResolved = true
+        extendsFrom(
+            configurations.getByName("implementation"),
+            configurations.getByName("runtimeOnly"),
+            internalPlatform,
+        )
+        attributes {
+            attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME))
+            attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+            attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.JAR))
+            attribute(Bundling.BUNDLING_ATTRIBUTE, objects.named(Bundling.EXTERNAL))
+            attribute(TargetJvmEnvironment.TARGET_JVM_ENVIRONMENT_ATTRIBUTE, objects.named(TargetJvmEnvironment.STANDARD_JVM))
+            attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, 21)
+        }
+        resolutionStrategy.eachDependency {
+            if (requested.group == "org.jetbrains.kotlin" && requested.name.startsWith("kotlin-stdlib")) {
+                useVersion(kotlinCoreLibrariesVersion)
+                because("match Kotlin coreLibrariesVersion / apiVersion in published metadata")
+            }
+            if (requested.group == "org.jetbrains.kotlinx" && requested.name.startsWith("kotlinx-coroutines")) {
+                useVersion(coroutinesFloor)
+                because("publish the kotlinx-coroutines floor version compatible with all supported Spring Boot 4.x releases")
+            }
+        }
+    }
+    dependencies {
+        add(internalPlatform.name, platform(project(dependenciesProject.path)))
+        testImplementation(platform(rootProject.libs.junit.bom))
+        testImplementation("ch.qos.logback:logback-classic")
+        testImplementation("org.junit.jupiter:junit-jupiter-api")
+        testImplementation("org.junit.jupiter:junit-jupiter-params")
+        testImplementation("me.ahoo.test:fluent-assert-core")
+        testImplementation("io.mockk:mockk") {
+            exclude(group = "org.slf4j", module = "slf4j-api")
+        }
+        testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+        testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine")
+    }
+}
+
+configure(setOf(codeCoverageReportProject)) {
+    // 聚合覆盖率解析各库模块的 runtimeElements（已不再携带 cocache-dependencies），需在此补充平台约束
+    val reportPlatform = configurations.create("codeCoveragePlatform") {
+        isCanBeConsumed = false
+        isCanBeResolved = false
+    }
+    dependencies.add(reportPlatform.name, dependencies.platform(project(dependenciesProject.path)))
+    configurations.matching { it.name == "aggregateCodeCoverageReportResults" }.configureEach {
+        extendsFrom(reportPlatform)
+    }
+}
+
+configure(libraryProjects + serverProjects) {
+    tasks.withType<Test>().configureEach {
         // 发现阶段的问题（如返回值不是 Unit 的 @Test 方法，`fun x() = runBlocking { … }`）让构建失败，而不是静默跳过这些测试
         systemProperty("junit.platform.discovery.issue.severity.critical", "WARNING")
         // 产物始终按 JDK 21 编译；-PtestJavaVersion=25 让测试运行在更新的 JDK 上，验证运行时兼容性
@@ -142,27 +228,12 @@ configure(libraryProjects) {
             )
         }
     }
-    dependencies {
-        api(platform(project(dependenciesProject.path)))
-        testImplementation(platform(rootProject.libs.junit.bom))
-        testImplementation("ch.qos.logback:logback-classic")
-        testImplementation("org.junit.jupiter:junit-jupiter-api")
-        testImplementation("org.junit.jupiter:junit-jupiter-params")
-        testImplementation("me.ahoo.test:fluent-assert-core")
-        testImplementation("io.mockk:mockk") {
-            exclude(group = "org.slf4j", module = "slf4j-api")
-        }
-        testImplementation("org.junit.jupiter:junit-jupiter-api")
-        testRuntimeOnly("org.junit.platform:junit-platform-launcher")
-        testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine")
-    }
 }
 
 // 库模块的主代码按 libs.versions.toml 的 kotlinx-coroutines 编译（受支持的最老 Spring Boot 管理的版本，见那里的注释）：
 // spring-boot-dependencies 的平台（4.2 管理 1.11.0）不得把编译类路径抬高，否则产物在 Boot 4.0、4.1（1.10.2）上调用不存在的方法。
 // 只改编译类路径，不发布：发布的 cocache-dependencies 照旧显式约束这个版本，测试运行时照旧用 Boot 管理的版本。
 // 测试代码与示例同样按它编译：-PtestSpringBootVersion=4.0.8 把测试运行时降到 1.10.2 时，按 1.11.0 编译的测试类会调用不存在的方法
-val coroutinesFloor: String = libs.versions.kotlinx.coroutines.get()
 configure(libraryProjects + serverProjects) {
     configurations.matching { it.name == "compileClasspath" || it.name == "testCompileClasspath" }.configureEach {
         resolutionStrategy.eachDependency {
@@ -230,6 +301,16 @@ configure(publishProjects) {
             val publishComponentName = if (isBom) "javaPlatform" else "java"
             create<MavenPublication>(publishName) {
                 from(components[publishComponentName])
+                if (!isBom) {
+                    versionMapping {
+                        usage("java-api") {
+                            fromResolutionOf("publicationClasspath")
+                        }
+                        usage("java-runtime") {
+                            fromResolutionOf("publicationClasspath")
+                        }
+                    }
+                }
                 pom {
                     name.set(project.name)
 
