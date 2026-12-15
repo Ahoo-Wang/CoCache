@@ -39,7 +39,7 @@ cocache:
 
 各层作用于经 [`CoCacheFactory`](./caches.md#factory) 创建的每个缓存：`@CoCache` 接口、spec bean，以及使用 starter 的工厂 bean 的库。直接用 `CacheRuntime.create` 创建的缓存是*未分层*的：任何一层都到不了它，启动日志与端点会标注出来。
 
-全局层中不适用于缓存类型、该层不允许或被[锁定](#locks)的配置项，对这个缓存跳过，而不是让启动失败：启动日志为它记录一行 `WARN`，端点把它列在 [`skippedConfiguration`](#policy-report) 中。全局层确实设置了的值，仍须对它作用到的每个缓存有效：`cocache.defaults.store.tombstone-ttl: forever` 让每个没有自己设置该值的 `VersionedStore` 失败，因为它的墓碑需要有限的寿命。
+全局层中不适用于缓存类型、该层不允许或被[锁定](#locks)的配置项，对这个缓存跳过，而不是让启动失败：启动日志为它记录一行 `WARN`，端点把它列在 [`skippedConfiguration`](#policy-report) 中。`cocache.defaults.store.tombstone-ttl: forever` 对 `VersionedStore` 同样跳过，因为它的墓碑需要有限的寿命（`cocache.caches.[name].tombstone-ttl: forever` 仍会失败）。全局层设置的其它值仍须对它作用到的每个缓存有效。
 
 ### 声明写出了哪些字段 {#declared-fields}
 
@@ -152,7 +152,7 @@ cocache.redis.command-timeout: "1500" needs a unit, e.g. 1500ms, 5m, PT2M.
 | 哨兵值 | 配置项 | 含义 |
 |--------|--------|------|
 | `forever` | `ttl`、`tombstone-ttl` | 永不过期。取最小值时任何有限寿命都优先于它。 |
-| `off`（或 `0s`） | `refresh-window` | 不提前刷新。在 YAML 中要加引号（`"off"`）：YAML 把不带引号的 `off` 读作 `false`，让启动失败。 |
+| `off`（或 `0s`） | `refresh-window` | 不提前刷新。在 YAML 中加引号（`"off"`）更清晰，但 YAML 把不带引号的 `off` 读作 `false` 时同样按 `off` 接受。 |
 | `unlimited` | `load-max-concurrent` | 不限制。`0` 会失败。 |
 
 - 除 `refresh-window: 0s` 之外，只有 `ttl-jitter`、`lease-wait` 与 `load-acquire-timeout` 可以为 `0s`；其它时长都必须为正。任何时长都不能为负，也不能超过 100 年。100 年的上限在创建缓存时检查，所以只让这个值作用到的缓存失败。
@@ -386,7 +386,7 @@ CoCache 不会带着无法兑现的配置运行，而是让启动失败。
 
 **全局层。** `cocache.defaults` 与 `cocache.overrides` 下 CoCache 不认识的键同样按 `caches-validation` 处理，在任何缓存创建之前检查：`fail` 启动失败，`warn` 告警并忽略这个键。它多半是 6.x 留下的，如 `cocache.defaults.ttl`（8.x 的字段在 `cocache.defaults.cache` 或 `cocache.defaults.store` 之下）或 `cocache.defaults.key-prefix`（现在是 `cocache.key-prefix`）；信息给出每一层的键该放在哪里（见[升级](./upgrade.md#configuration)）。`cocache` 下的其它配置项（如 `cocache.redis.*`）按 Spring Boot 的一般规则绑定：不认识的键被忽略。
 
-第三条只告警，是因为这样的缓存可能在启动之后才创建，而事故中写下的覆盖不应让应用起不来。名称检查只在所有单例创建完成时执行一次，看不到库在那之后才创建的缓存（在运行时，或在延迟初始化的 bean 中）。这样的库以 `CacheNameContributor` bean 发布它可能创建的缓存名。这个接口在 `cocache-spring` 中，库发布它不必依赖 starter：
+第四条（未分层的缓存）只告警，是因为这样的缓存可能在启动之后才创建，而事故中写下的覆盖不应让应用起不来。名称检查只在所有单例创建完成时执行一次，看不到库在那之后才创建的缓存（在运行时，或在延迟初始化的 bean 中）。这样的库以 `CacheNameContributor` bean 发布它可能创建的缓存名。这个接口在 `cocache-spring` 中，库发布它不必依赖 starter：
 
 ```kotlin
 import me.ahoo.cocache.spring.CacheNameContributor

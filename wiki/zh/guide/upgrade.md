@@ -17,7 +17,7 @@ CoCache 8.0 与 6.x 之间是一次彻底的切换，不是兼容的升级：
 
 1. **为每个缓存选择类型。** 6.x 只有一个 `Cache`，有没有 loader 都是它；8.x 有五个类型，由一个问题选出：Redis 丢了一个 key，本进程能否按需重建它？按下面的[类型对照](#types)选择，拿不准时看[选择类型](./caches.md#types)。选错类型是升级中最严重的错误：声明为 `Cache` 的唯一副本默认一小时后过期。
 2. **修改代码。** 大部分 API 变化是编译错误，错误本身指向改法（见 [API](#api)）。少数变化能编译通过、行为却不同：仔细阅读[这些变化](#behavior)。
-3. **重写配置。** 若干配置项改了含义或名字，Spring Boot 不加告警地忽略旧的配置项（见[配置项](#configuration)）。
+3. **重写配置。** 若干配置项改了含义或名字：`cocache.defaults`、`cocache.overrides` 与 `cocache.caches` 下不认识的旧键默认让启动失败，其余改名的配置项（如 `cocache.redis.*`）则由 Spring Boot 不加告警地忽略（见[配置项](#configuration)）。
 4. **在第一个 8.x 实例启动之前更新 Redis ACL**（见 [ACL](#acl)）。
 5. **规划冷启动。** 切换之后每个派生缓存都是空的，读取方会同时从数据源加载。分批启动实例，每批的量以数据源承受得住为准。
 6. **导出必须保留的数据。** 只有 Redis 保存的数据（6.x 中没有 loader 的 `Cache`、`SetCache`）在切换的第 2 步被删除。之后还需要它的话，先导出，切换之后再写回去，或者给这个缓存一个数据源。
@@ -88,7 +88,7 @@ CoCache 8.0 与 6.x 之间是一次彻底的切换，不是兼容的升级：
 
 ## 编译不报错的行为变化 {#behavior}
 
-- **`cocache.defaults.*` 现在低于声明**，分为 `cocache.defaults.cache.*` 与 `cocache.defaults.store.*`。旧的 `cocache.defaults.<field>` 覆盖所有声明；现在 Spring Boot 不加告警地忽略它。要让某个值压过声明，用 `cocache.overrides.*`（只收紧）或 `cocache.caches.[name].*`（见[配置项](#configuration)）。
+- **`cocache.defaults.*` 现在低于声明**，分为 `cocache.defaults.cache.*` 与 `cocache.defaults.store.*`。旧的 `cocache.defaults.<field>` 覆盖所有声明；保留它现在默认**让启动失败**（`cocache.caches-validation: warn` 时告警并忽略）。要让某个值压过声明，用 `cocache.overrides.*`（只收紧）或 `cocache.caches.[name].*`（见[配置项](#configuration)）。
 - **没有匹配的 loader 的 `Cache` 接口启动失败**，除非声明 `source = EXTERNAL`。6.x 中它没有数据源也能启动。
 - **`lookup` 返回 `Unknown`，不再抛出。** 设置 `read-failure: throw` 时（以及 6.9 起没有 loader 的缓存上），读取失败让 `lookup` 抛出 `CacheReadException`；现在它返回 `Lookup.Unknown`。依赖这个异常在故障时拒绝（fail closed）、又把任何不是 `Present` 的结果当作“不存在”的代码（`as? Lookup.Present`、一个 `else` 分支），现在会在故障时放行（fail open）。
 - **结果未知的 `Cache.put` 不抛出**（默认的 `invalidate-failure: retry` 下）：它改为登记这些 key 的失效（见[补偿结果未知的写入](./cache.md#failures)）。
@@ -114,7 +114,7 @@ CoCache 8.0 与 6.x 之间是一次彻底的切换，不是兼容的升级：
 | `cocache.defaults.key-prefix` | `cocache.key-prefix` | 不参与分层；配置仍优先于声明。6.x 的键**让启动失败**。`cocache.caches-validation: warn` 时只告警，前缀回到 `cocache:`，原来用不同前缀共用一个 Redis 的应用会因此共用 key 与失效频道 |
 | `ttl-forever: true` | `ttl: forever` | |
 | 不带单位的数字：`cocache.defaults` 与 `cocache.caches` 下按秒（`ttl: 600`），`cocache.redis` 下按毫秒（`command-timeout: 2000`） | `ttl: 10m`、`command-timeout: 2s` | 每个时长都必须带单位，不带单位的数字让启动失败（见[时长](./configuration.md#durations)）。注解仍按秒 |
-| `refresh-window: 0` | `refresh-window: "off"`（或 `0s`） | `off` 要加引号：YAML 把不带引号的 `off` 读作 `false` |
+| `refresh-window: 0` | `refresh-window: "off"`（或 `0s`） | 给 `"off"` 加引号在 YAML 中更清晰（YAML 把不带引号的 `off` 读作 `false`，CoCache 同样按 `off` 接受） |
 | `load-max-concurrent: 0`（不限制） | `load-max-concurrent: unlimited` | `0` 让启动失败 |
 | `load-async-timeout` | `load-timeout` | 同时约束同步的跟随者 |
 | `foreign-format` | 删除 | |

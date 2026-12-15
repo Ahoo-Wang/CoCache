@@ -151,7 +151,7 @@ The defaults above are the derived types'. `Store`, `VersionedStore` and `SetSto
 - The window must be below `ttl - ttl-jitter` and below `local-max-age` (with defaults, under 5 minutes), or startup fails.
 - Only caches with a source refresh (`Cache` with a loader, `VersionedCache`); authoritative types and negative entries do not. A failed or skipped refresh only logs; values still expire normally.
 - Refreshes run on a bounded pool (at most 4 threads, queue 1024); overflow counts in `cocache.refresh.rejections`.
-- Turn a declared window off with `cocache.caches.[name].refresh-window: "off"` (quoted: YAML reads a bare `off` as `false`), `@CoCache(refreshWindow = 0)`, or `refreshWindow = off()` in a customizer. A window that a global layer makes too long is turned off for that cache with a warning; one that the declaration or `caches.[name]` makes too long fails startup.
+- Turn a declared window off with `cocache.caches.[name].refresh-window: "off"` (quoting `"off"` is clearer in YAML, though a bare `off` read as `false` is also accepted), `@CoCache(refreshWindow = 0)`, or `refreshWindow = off()` in a customizer. A window that a global layer makes too long is turned off for that cache with a warning; one that the declaration or `caches.[name]` makes too long fails startup.
 
 ## Redis down during a write
 
@@ -159,7 +159,7 @@ The defaults above are the derived types'. `Store`, `VersionedStore` and `SetSto
 - `Cache.put` / `putAll`: the local L2 copy is dropped either way. When the outcome is unknown (timeout, connection dropped mid-reply) and `invalidate-failure` is `retry` (the default), the call does not throw: the value may be in Redis now or later, so CoCache queues a compensating invalidation of those keys on the same retry queue, and they converge to "reload from the source" (a put that lands after the compensating delete lives until its TTL). The log reads `Cache[…] - put […] failed, retrying the invalidation.` A put that definitely did not run (`outcomeUnknown = false`), or any failed put under `invalidate-failure: throw`, throws `CacheWriteException`. Callers cannot rely on an exception to learn that Redis failed.
 - Every other write throws `CacheWriteException` and is never retried: `Store` and `SetStore` writes, conditional and versioned writes, `evict`, `purge`, `Store.delete` / `deleteIfMatch`. A delayed delete of an only copy could remove a value written after the failure, and a retried `DEL` would drop a version.
 - `CacheWriteException.outcomeUnknown`: `false` means the write did not happen (rejected before it was sent, or refused on unreadable content); `true` means it may have run (timeout, dropped connection) and may still run; on an atomic-broadcast backend its late broadcast also drops the writer instance's own stale copy within `local-max-age`. Retrying a thrown `put` on a `Cache` is safe; on a `Store` it is a new last-writer-wins write; replaying `putIfNewer` with the same version is safe; re-read before retrying `putIfMatch` / `deleteIfMatch`.
-- The retry limits come from `RetryPolicy` on the `CacheRuntime`; in Spring Boot declare your own `CacheRuntime` bean to change them.
+- The retry limits come from `RetryPolicy` on the `CacheRuntime`; in Spring Boot declare a `CacheRuntimeBuilderCustomizer` bean to change them (do not replace `cocacheRuntime`, which drops starter wiring).
 
 ## Staleness bounds
 

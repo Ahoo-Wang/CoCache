@@ -240,4 +240,4 @@ cocache:
 
 **`Store.put`** 与 **`putAll`**，以及 `SetStore` 的写入 `add`、`remove`、`put`、`clear`，总是抛出 `CacheWriteException`。结果未知时，重试 `Store.put` 是一次新的后写者胜的写入；重试 `add` 或 `remove` 是安全的。
 
-重试队列的上限来自 `CacheRuntime` 上的 `RetryPolicy`。在 Spring Boot 中修改它，需要声明自己的 `CacheRuntime` bean（见[配置参考](./configuration.md#beyond-properties)）。在健康检查详情（`pendingInvalidations`）和[可观测性](../operations/observability.md)中观察这个队列。
+重试队列的上限来自 `CacheRuntime` 上的 `RetryPolicy`。在 Spring Boot 中修改它，声明一个 `CacheRuntimeBuilderCustomizer` bean（见[配置参考](./configuration.md#customizers)）。在健康检查详情（`pendingInvalidations`）和[可观测性](../operations/observability.md)中观察这个队列。

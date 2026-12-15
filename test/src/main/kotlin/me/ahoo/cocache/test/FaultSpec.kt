@@ -63,7 +63,7 @@ abstract class FaultSpec {
 
     /**
      * 后端的存储提供的可选能力（RFC 0005 §4.3），没有默认值：规范断言存储提供的能力与它完全相同（多出来的也算失败）、
-     * 每个访问器稳定。本规范的用例不需要可选能力。
+     * 每个访问器稳定。本规范的大多数用例不需要可选能力；`Store` 用例需要 [L1Capability.CONDITIONAL]，未声明时跳过。
      */
     protected abstract val expectedCapabilities: Set<L1Capability>
 
@@ -169,10 +169,7 @@ abstract class FaultSpec {
         access.cache(create(spec(policy, name)))
 
     /**
-     * 没有数据源的缓存（L1 是唯一副本，只由写入方写入）。
-     */
-    /**
-     * 同名、同 keyspace 的 `Store`（要求 [L1Capability.CONDITIONAL]，没有声明时跳过这个用例）。
+     * 同名、同 keyspace 的 `Store`（没有数据源，L1 是唯一副本，只由写入方写入；要求 [L1Capability.CONDITIONAL]，没有声明时跳过这个用例）。
      */
     private fun CacheRuntime.store(): Store<String, String> {
         CapabilityDeclaration.assume(expectedCapabilities, arrayOf(L1Capability.CONDITIONAL))

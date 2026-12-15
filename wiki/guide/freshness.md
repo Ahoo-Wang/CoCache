@@ -240,4 +240,4 @@ A write whose outcome is unknown can land later and then broadcasts its invalida
 
 **`Store.put`** and **`putAll`**, and the `SetStore` writes `add`, `remove`, `put` and `clear`, always throw `CacheWriteException`. When the outcome is unknown, retrying a `Store.put` is a new last-writer-wins write; retrying `add` or `remove` is safe.
 
-The retry queue's limits come from `RetryPolicy` on the `CacheRuntime`. To change them in Spring Boot, declare your own `CacheRuntime` bean ([Configuration Reference](./configuration.md#beyond-properties)). Watch the queue in the health details (`pendingInvalidations`) and in [Observability](/operations/observability).
+The retry queue's limits come from `RetryPolicy` on the `CacheRuntime`. To change them in Spring Boot, declare a `CacheRuntimeBuilderCustomizer` bean ([Configuration Reference](./configuration.md#customizers)). Watch the queue in the health details (`pendingInvalidations`) and in [Observability](/operations/observability).

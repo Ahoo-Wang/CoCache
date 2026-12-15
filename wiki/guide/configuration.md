@@ -39,7 +39,7 @@ Defaults sit below the declaration because the declaration knows the data: a lib
 
 The layers reach every cache created through [`CoCacheFactory`](./caches.md#factory): `@CoCache` interfaces, spec beans, and libraries that use the starter's factory bean. A cache created directly with `CacheRuntime.create` is *unlayered*: no layer reaches it, and the start log and endpoint say so.
 
-A key in a global layer that doesn't apply to a cache's type, isn't allowed in that layer, or is [locked](#locks) is skipped for that cache instead of failing startup: the start log has a `WARN` line for it and the endpoint lists it under [`skippedConfiguration`](#policy-report). A value a global layer does set must still be valid for each cache it reaches: `cocache.defaults.store.tombstone-ttl: forever` fails every `VersionedStore` that doesn't set its own, because its tombstones need a finite lifetime.
+A key in a global layer that doesn't apply to a cache's type, isn't allowed in that layer, or is [locked](#locks) is skipped for that cache instead of failing startup: the start log has a `WARN` line for it and the endpoint lists it under [`skippedConfiguration`](#policy-report). `cocache.defaults.store.tombstone-ttl: forever` is likewise skipped for a `VersionedStore`, because its tombstones need a finite lifetime (`cocache.caches.[name].tombstone-ttl: forever` still fails). Any other value a global layer sets must still be valid for each cache it reaches.
 
 ### Which fields a declaration writes {#declared-fields}
 
@@ -152,7 +152,7 @@ cocache.redis.command-timeout: "1500" needs a unit, e.g. 1500ms, 5m, PT2M.
 | Sentinel | Keys | Meaning |
 |----------|------|---------|
 | `forever` | `ttl`, `tombstone-ttl` | Never expires. In a minimum, any finite lifetime wins over it. |
-| `off` (or `0s`) | `refresh-window` | No refresh-ahead. In YAML, quote it (`"off"`): YAML reads a bare `off` as `false`, which fails startup. |
+| `off` (or `0s`) | `refresh-window` | No refresh-ahead. In YAML, quoting it (`"off"`) is clearer, though a bare `off` (read by YAML as `false`) is also accepted as `off`. |
 | `unlimited` | `load-max-concurrent` | No limit. `0` fails. |
 
 - Apart from `refresh-window: 0s`, only `ttl-jitter`, `lease-wait` and `load-acquire-timeout` may be `0s`; every other duration must be positive. None may be negative, and none may exceed 100 years. The 100-year limit is checked when a cache is created, so it fails only the caches the value reaches.
@@ -386,7 +386,7 @@ CoCache fails startup instead of running with a configuration it can't honor.
 
 **Global layers.** A key CoCache doesn't know under `cocache.defaults` or `cocache.overrides` follows `caches-validation` too, checked before any cache is created: `fail` stops startup, `warn` logs it and ignores the key. Most often it is left over from 6.x, such as `cocache.defaults.ttl` (8.x fields sit under `cocache.defaults.cache` or `cocache.defaults.store`) or `cocache.defaults.key-prefix` (now `cocache.key-prefix`); the message names where each layer's keys go ([upgrade](./upgrade.md#configuration)). Other keys under `cocache`, such as `cocache.redis.*`, are bound by Spring Boot's usual rules: an unknown one is ignored.
 
-The third rule only warns because such a cache may be created after startup, and an override written during an incident shouldn't stop the application. The name check runs once, when all singletons exist, so it doesn't see a cache that a library creates later, at runtime or in a lazily initialized bean. Such a library publishes the names it may create with a `CacheNameContributor` bean. The interface lives in `cocache-spring`, so a library can publish it without depending on the starter:
+The fourth row (unlayered caches) only warns because such a cache may be created after startup, and an override written during an incident shouldn't stop the application. The name check runs once, when all singletons exist, so it doesn't see a cache that a library creates later, at runtime or in a lazily initialized bean. Such a library publishes the names it may create with a `CacheNameContributor` bean. The interface lives in `cocache-spring`, so a library can publish it without depending on the starter:
 
 ```kotlin
 import me.ahoo.cocache.spring.CacheNameContributor
