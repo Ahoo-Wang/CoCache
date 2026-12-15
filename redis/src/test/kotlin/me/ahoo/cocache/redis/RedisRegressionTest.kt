@@ -36,10 +36,15 @@ import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.spyk
 import io.mockk.verify
+import me.ahoo.cocache.api.spi.Envelope
+import me.ahoo.cocache.api.spi.InvalidationFrame
 import me.ahoo.cocache.api.spi.Keyspace
+import me.ahoo.cocache.api.spi.L1Read
+import me.ahoo.cocache.api.spi.NodeId
 import me.ahoo.cocache.test.Concurrency.awaitCondition
 import me.ahoo.test.asserts.assert
 import org.junit.jupiter.api.Test
+import java.nio.ByteBuffer
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
@@ -156,18 +161,75 @@ class RedisRegressionTest {
                 .assert().isInstanceOf(RedisException::class.java)
                 .hasMessageContaining("no upstream nodes")
 
-            val upstream =
-                clusterNode("master", 7000, (0 until SlotHash.SLOT_COUNT).toList(), RedisClusterNode.NodeFlag.UPSTREAM)
+            val upstream1 = clusterNode(
+                "master1",
+                7000,
+                (0 until SlotHash.SLOT_COUNT / 2).toList(),
+                RedisClusterNode.NodeFlag.UPSTREAM
+            )
+            val upstream2 = clusterNode(
+                "master2",
+                7001,
+                (SlotHash.SLOT_COUNT / 2 until SlotHash.SLOT_COUNT).toList(),
+                RedisClusterNode.NodeFlag.UPSTREAM
+            )
             every { clusterConnection.partitions } returns Partitions().apply {
-                add(upstream)
+                add(upstream1)
+                add(upstream2)
                 updateCache()
             }
-            val nodeAsync = stub<RedisAsyncCommands<ByteArray, ByteArray>>(
+            val node1Async = stub<RedisAsyncCommands<ByteArray, ByteArray>>(
                 "info" to { completed("maxmemory_policy:noeviction\r\n") }
             )
-            val nodeConn = stub<StatefulRedisConnection<ByteArray, ByteArray>>("async" to { nodeAsync })
-            every { clusterConnection.getConnection("localhost", 7000) } returns nodeConn
-            connections.maxmemoryPolicies().assert().isEqualTo(mapOf("localhost:7000" to "noeviction"))
+            val node2Async = stub<RedisAsyncCommands<ByteArray, ByteArray>>(
+                "info" to { completed("maxmemory_policy:volatile-lru\r\n") }
+            )
+            val node1Conn = stub<StatefulRedisConnection<ByteArray, ByteArray>>("async" to { node1Async })
+            val node2Conn = stub<StatefulRedisConnection<ByteArray, ByteArray>>("async" to { node2Async })
+            every { clusterConnection.getConnectionAsync("localhost", 7000) } returns CompletableFuture.completedFuture(node1Conn)
+            every { clusterConnection.getConnectionAsync("localhost", 7001) } returns CompletableFuture.completedFuture(node2Conn)
+            connections.maxmemoryPolicies().assert().isEqualTo(
+                mapOf("localhost:7000" to "noeviction", "localhost:7001" to "volatile-lru")
+            )
+            verify(exactly = 0) { clusterConnection.getConnection(any<String>(), any<Int>()) }
+        }
+    }
+
+    /**
+     * 缺陷复现：`maxmemoryPolicyOf` 必须拒绝空白策略值；Cluster 并发读取 `INFO memory` 多节点失败时保留全部异常。
+     */
+    @Test
+    fun maxmemoryPolicyRejectsBlankAndAggregatesClusterFailures() {
+        runCatching { RedisConnections.maxmemoryPolicyOf("# Memory\r\nmaxmemory_policy:\r\n") }.exceptionOrNull()
+            .assert().isInstanceOf(RedisException::class.java)
+        runCatching { RedisConnections.maxmemoryPolicyOf("# Memory\r\nmaxmemory_policy:   \r\n") }.exceptionOrNull()
+            .assert().isInstanceOf(RedisException::class.java)
+
+        val clusterConnection = mockk<StatefulRedisClusterConnection<ByteArray, ByteArray>>(relaxed = true)
+        every { clusterConnection.partitions } returns Partitions().apply {
+            add(clusterNode("m1", 7000, (0 until SlotHash.SLOT_COUNT / 2).toList(), RedisClusterNode.NodeFlag.UPSTREAM))
+            add(
+                clusterNode(
+                    "m2",
+                    7001,
+                    (SlotHash.SLOT_COUNT / 2 until SlotHash.SLOT_COUNT).toList(),
+                    RedisClusterNode.NodeFlag.UPSTREAM
+                )
+            )
+            updateCache()
+        }
+        val err1 = RedisException("node1 failed")
+        val err2 = RedisException("node2 failed")
+        every { clusterConnection.getConnectionAsync("localhost", 7000) } returns CompletableFuture.failedFuture(err1)
+        every { clusterConnection.getConnectionAsync("localhost", 7001) } returns CompletableFuture.failedFuture(err2)
+        val client = mockk<RedisClusterClient>()
+        every { client.connect(ByteArrayCodec.INSTANCE) } returns clusterConnection
+        every { client.connectPubSub(ByteArrayCodec.INSTANCE) } returns mockk(relaxed = true)
+        every { client.resources } returns mockk(relaxed = true)
+        RedisConnections(client, Duration.ofSeconds(1)).use { connections ->
+            val multiError = runCatching { connections.maxmemoryPolicies() }.exceptionOrNull()
+            multiError.assert().isSameAs(err1)
+            multiError?.suppressed?.toList().assert().containsExactly(err2)
         }
     }
 
@@ -241,6 +303,174 @@ class RedisRegressionTest {
         every { connections.joinAll(any<List<CompletableFuture<String>>>()) } returns emptyList()
         PubSubInvalidationChannel(connections, subMs, Duration.ofMillis(10)).use { }
         CommandConnectionHeartbeat(connections, subMs, 1, schedule = true).use { }
+    }
+
+    /**
+     * 缺陷复现：Sharded 通道存在未确认的订阅时，即使其余节点 PING 成功（或没有已确认节点），心跳也不得报告健康，直到重新确认。
+     */
+    @Test
+    fun shardedChannelHeartbeatReportsUnhealthyWhileChannelsRemainUnconfirmed() {
+        val cluster = FailoverClusterPubSub()
+        val recorded = RecordingListener()
+        val channelBytes = "cocache:inv:ns".toByteArray()
+        ShardedInvalidationChannel(
+            connectionsOf(cluster.pubSub),
+            Duration.ofHours(1),
+            Duration.ofMillis(10)
+        ).use { ch ->
+            ch.subscribe(ns, recorded)
+            val handler = requireNotNull(cluster.listener)
+            handler.ssubscribed(cluster.n1, channelBytes, 1)
+            ch.probe()
+            ch.lastHeartbeatFailure.assert().isNull()
+
+            // 故障切换到 n2 但尚未确认订阅：probe 之后心跳必须为不健康
+            cluster.switchOwnerToN2()
+            ch.probe()
+            ch.lastHeartbeatFailure.assert().isNotNull().contains("cocache:inv:ns")
+
+            // 重新确认后，下一次心跳恢复健康
+            handler.ssubscribed(cluster.n2, channelBytes, 1)
+            ch.probe()
+            ch.lastHeartbeatFailure.assert().isNull()
+        }
+    }
+
+    /**
+     * 缺陷复现：`Subscription.close()` 必须幂等：重复关闭同一个句柄不得误删同一监听者的其它订阅或提前退订频道。
+     */
+    @Test
+    fun subscriptionCloseIsIdempotentAndPreservesOtherSubscriptionsOfSameListener() {
+        val unsubscribes = AtomicInteger()
+        var pubSubListener: io.lettuce.core.pubsub.RedisPubSubListener<ByteArray, ByteArray>? = null
+        val async = stub<RedisPubSubAsyncCommands<ByteArray, ByteArray>>(
+            "subscribe" to { completed<Void?>(null) },
+            "unsubscribe" to {
+                unsubscribes.incrementAndGet()
+                completed<Void?>(null)
+            },
+            "ping" to { completed("PONG") },
+        )
+        val pubSub = stub<StatefulRedisPubSubConnection<ByteArray, ByteArray>>(
+            "addListener" to { args ->
+                @Suppress("UNCHECKED_CAST")
+                pubSubListener = args[0] as io.lettuce.core.pubsub.RedisPubSubListener<ByteArray, ByteArray>
+                null
+            },
+            "async" to { async },
+        )
+        PubSubInvalidationChannel(connectionsOf(pubSub), Duration.ofHours(1), Duration.ofMillis(10)).use { ch ->
+            val listener = RecordingListener()
+            val first = ch.subscribe(ns, listener)
+            val second = ch.subscribe(ns, listener)
+            first.close()
+            first.close()
+            unsubscribes.get().assert().isZero()
+
+            val frame = InvalidationFrame.encode(NodeId.random(), listOf("cocache:ns:k1"))
+            requireNotNull(pubSubListener).message("cocache:inv:ns".toByteArray(), frame)
+            listener.received.size.assert().isEqualTo(1)
+
+            second.close()
+            second.close()
+            unsubscribes.get().assert().isEqualTo(1)
+        }
+    }
+
+    /**
+     * 缺陷复现：`RedisConnections.close()` 与 `RedisBackend.close()` 前面步骤抛出时，必须继续关闭后续连接与自建资源，
+     * 并将后续异常附为 suppressed。
+     */
+    @Test
+    fun closeContinuesRemainingResourcesWhenEarlierCloseThrows() {
+        val pubSubError = IllegalStateException("pubSub close failed")
+        val connError = IllegalStateException("connection close failed")
+        val commands = mockk<StatefulRedisConnection<ByteArray, ByteArray>>(relaxed = true)
+        val pubSub = mockk<StatefulRedisPubSubConnection<ByteArray, ByteArray>>(relaxed = true)
+        every { pubSub.close() } throws pubSubError
+        every { commands.close() } throws connError
+        val client = mockk<RedisClient>(relaxed = true)
+        every { client.connect(ByteArrayCodec.INSTANCE) } returns commands
+        every { client.connectPubSub(ByteArrayCodec.INSTANCE) } returns pubSub
+        every { client.resources } returns mockk(relaxed = true)
+        every { client.options } returns io.lettuce.core.ClientOptions.builder()
+            .disconnectedBehavior(io.lettuce.core.ClientOptions.DisconnectedBehavior.REJECT_COMMANDS)
+            .build()
+
+        val connections = RedisConnections(client, Duration.ofSeconds(1))
+        val connCloseFailure = runCatching { connections.close() }.exceptionOrNull()
+        connCloseFailure.assert().isSameAs(pubSubError)
+        connCloseFailure?.suppressed?.toList().assert().containsExactly(connError)
+        verify(exactly = 1) { pubSub.close() }
+        verify(exactly = 1) { commands.close() }
+
+        // RedisBackend.close() 在 connections.close() 失败后仍关闭自建 client 与 DefaultClientResources
+        val ownedResources = spyk(DefaultClientResources.create())
+        val ownedClient = mockk<RedisClient>(relaxed = true)
+        val ownedCommands = mockk<StatefulRedisConnection<ByteArray, ByteArray>>(relaxed = true)
+        val ownedPubSub = mockk<StatefulRedisPubSubConnection<ByteArray, ByteArray>>(relaxed = true)
+        val closeBoom = IllegalStateException("pubsub close boom")
+        every { ownedPubSub.close() } throws closeBoom
+        every { ownedClient.connect(ByteArrayCodec.INSTANCE) } returns ownedCommands
+        every { ownedClient.connectPubSub(ByteArrayCodec.INSTANCE) } returns ownedPubSub
+        every { ownedClient.resources } returns ownedResources
+        mockkStatic(DefaultClientResources::class) {
+            every { DefaultClientResources.create() } returns ownedResources
+            mockkStatic(RedisClient::class) {
+                every { RedisClient.create(any<ClientResources>(), any<RedisURI>()) } returns ownedClient
+                val backend = RedisBackend.standalone(RedisURI.create("localhost", 6379))
+                val backendFailure = runCatching { backend.close() }.exceptionOrNull()
+                backendFailure.assert().isSameAs(closeBoom)
+            }
+        }
+        verify(exactly = 1) { ownedCommands.close() }
+        verify(exactly = 1) { ownedClient.shutdown() }
+        verify(exactly = 1) { ownedResources.shutdown() }
+    }
+
+    /**
+     * 缺陷复现：`RedisScripts.decodeRead` 在格式 2 标量的段超出字节长度（`offset < 0`）时必须保留 `refreshGranted`，
+     * 以便调用方按 I-F 释放已授予的刷新令牌。
+     */
+    @Test
+    fun decodeScalarPreservesRefreshGrantedWhenSegmentsAreTruncated() {
+        val truncated = ByteBuffer.allocate(RedisScripts.HEADER_SIZE + 2)
+            .put(RedisScripts.MAGIC)
+            .put(RedisScripts.FORMAT.toByte())
+            .put(RedisScripts.STATE_VALUE)
+            .put(RedisScripts.FLAG_EXTENSION.toByte())
+            .put(ByteArray(24))
+            .putDouble(0.0)
+            .putShort(40) // 声明 40 字节扩展区，实际截断
+            .array()
+        val hit = RedisScripts.decodeRead(
+            listOf(RedisScripts.RESULT_SCALAR, 1000L, truncated, 1L)
+        ) as L1Read.Hit
+        hit.format.assert().isEqualTo(RedisScripts.UNRECOGNIZED)
+        hit.envelope.assert().isEqualTo(Envelope.Scalar(truncated))
+        hit.refreshGranted.assert().isTrue()
+    }
+
+    /**
+     * 缺陷复现（Lua 脚本形态）：
+     * - `READ` 对 `E` 的 lease 与 `V` 的刷新令牌同时防护 `held < 0`（时钟回拨）与 `NaN`；
+     * - `PUT_IF_NEWER` 的 `versioned_state` 使用 `GETRANGE` + `STRLEN`，不以 `GET` 复制整段大载荷；
+     * - `RECLAIM` 校验集合指纹时使用 `HKEYS`，不以 `HGETALL` 复制外部 Hash 的全部字段值。
+     */
+    @Test
+    fun luaScriptsGuardClockSkewUseHeaderOnlyVersionedCheckAndHkeysReclaim() {
+        val read = String(RedisScripts.READ.source, Charsets.UTF_8)
+        read.assert().contains("not (held >= 0 and held <= ttl)")
+        read.assert().contains("not (held >= 0 and held <= tonumber(ARGV[5]))")
+
+        val putIfNewer = String(RedisScripts.PUT_IF_NEWER.source, Charsets.UTF_8)
+        putIfNewer.assert().contains("GETRANGE")
+        putIfNewer.assert().contains("STRLEN")
+        putIfNewer.assert().doesNotContain("redis.call('GET'")
+
+        val reclaim = String(RedisScripts.RECLAIM.source, Charsets.UTF_8)
+        reclaim.assert().contains("redis.call('HKEYS', key)")
+        reclaim.assert().doesNotContain("HGETALL")
     }
 
     private fun threeShardPartitions(): Partitions {

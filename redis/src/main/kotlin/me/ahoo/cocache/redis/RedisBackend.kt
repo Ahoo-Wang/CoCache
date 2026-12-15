@@ -129,13 +129,10 @@ class RedisBackend private constructor(
         }
         connections = closeOnFailure(::shutdownOwned) { RedisConnections(client, options.commandTimeout, timeouts) }
         invalidationChannel = closeOnFailure({
-            connections.close()
-            shutdownOwned()
+            closeAll({ connections.close() }, ::shutdownOwned)
         }) { RedisInvalidationChannel.create(connections, options) }
         commandHeartbeat = closeOnFailure({
-            invalidationChannel.close()
-            connections.close()
-            shutdownOwned()
+            closeAll({ invalidationChannel.close() }, { connections.close() }, ::shutdownOwned)
         }) { CommandConnectionHeartbeat(connections, options.heartbeat, options.commandHeartbeatFailures) }
     }
 
@@ -314,25 +311,27 @@ class RedisBackend private constructor(
     }
 
     private fun shutdownOwned() {
-        if (ownsClient) {
-            client.shutdown()
-        }
-        ownedResources?.shutdown()
+        closeAll(
+            { if (ownsClient) client.shutdown() },
+            { ownedResources?.shutdown() },
+        )
     }
 
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
-     * 幂等：重复关闭什么也不做。
+     * 幂等：重复关闭什么也不做；前面步骤抛出时仍继续关闭剩余资源。
      */
     override fun close() {
         if (!closed.compareAndSet(false, true)) {
             return
         }
-        commandHeartbeat.close()
-        invalidationChannel.close()
-        connections.close()
-        shutdownOwned()
+        closeAll(
+            { commandHeartbeat.close() },
+            { invalidationChannel.close() },
+            { connections.close() },
+            ::shutdownOwned,
+        )
     }
 
     companion object {
@@ -369,14 +368,21 @@ class RedisBackend private constructor(
         private val TCP_USER_TIMEOUT = Duration.ofSeconds(30)
 
         /**
-         * 执行 [block]；失败（任何异常）时先执行 [cleanup] 再抛出。
+         * 执行 [block]；失败（任何异常）时先执行 [cleanup]（其自身异常附为 suppressed，不掩盖原始异常）再抛出。
          */
+        @Suppress("TooGenericExceptionCaught")
         private inline fun <T> closeOnFailure(cleanup: () -> Unit, block: () -> T): T {
-            var succeeded = false
             try {
-                return block().also { succeeded = true }
-            } finally {
-                if (!succeeded) cleanup()
+                return block()
+            } catch (e: Throwable) {
+                try {
+                    cleanup()
+                } catch (cleanupError: Throwable) {
+                    if (cleanupError !== e) {
+                        e.addSuppressed(cleanupError)
+                    }
+                }
+                throw e
             }
         }
 
@@ -527,8 +533,9 @@ class RedisBackend private constructor(
             val named = uri.named(options.clientName)
             val clientOptions = ClientOptions.builder().ownedDefaults(options).build()
             val owned = if (options.clientResources == null) DefaultClientResources.create() else null
-            val client = closeOnFailure({ owned?.shutdown() }) {
-                RedisClient.create(options.clientResources ?: owned, named).apply {
+            var created: RedisClient? = null
+            val client = closeOnFailure({ closeAll({ created?.shutdown() }, { owned?.shutdown() }) }) {
+                RedisClient.create(options.clientResources ?: owned, named).also { created = it }.apply {
                     this.options = clientOptions
                 }
             }
@@ -548,8 +555,9 @@ class RedisBackend private constructor(
                 )
                 .build()
             val owned = if (options.clientResources == null) DefaultClientResources.create() else null
-            val client = closeOnFailure({ owned?.shutdown() }) {
-                RedisClusterClient.create(options.clientResources ?: owned, named).apply {
+            var created: RedisClusterClient? = null
+            val client = closeOnFailure({ closeAll({ created?.shutdown() }, { owned?.shutdown() }) }) {
+                RedisClusterClient.create(options.clientResources ?: owned, named).also { created = it }.apply {
                     setOptions(clientOptions)
                 }
             }
