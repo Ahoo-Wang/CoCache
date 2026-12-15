@@ -1,6 +1,6 @@
 # 待办清单
 
-截至 2026-11-04（6.10.0 已发布；v8 按 RFC 0005 实施完成，8.0.0 准备预发布）。本文只列**下一步要做的事**与验收标准；目标与分期的依据在 [roadmap](roadmap.md)，设计与论证在 [RFC 0005](rfc/0005-v8-target-architecture.md)，现行规范在 [architecture.md](architecture.md)。完成一项后从本文删除，并在 roadmap 的对应版本中记为已交付。
+截至 2026-12-08（8.x 已发布，当前最新为 8.2.1；6.x 修复进 `6.x` 维护分支）。本文只列**下一步要做的事**与验收标准；目标与分期的依据在 [roadmap](roadmap.md)，设计与论证在 [RFC 0005](rfc/0005-v8-target-architecture.md)，现行规范在 [architecture.md](architecture.md)。完成一项后从本文删除，并在 roadmap 的对应版本中记为已交付。
 
 编号沿用 RFC 0005：附录 A 的审查发现写作 A.xx，第一轮、第二轮对抗验证的发现写作 C / M / P / U，第三轮写作 K / S、维护者对它的决定写作 D1–D8，未决问题写作 Q，v8 的里程碑写作 M1–M8（RFC 0005 §10）。
 
@@ -75,9 +75,9 @@
   - 仓库设置（维护者操作）：GitHub Pages 的部署环境 `github-pages` 允许 `6.x`；`6.x` 的分支保护规则与 `main` 一致。
   - `main`：基线 JDK 21；停止发布 wiki；CONTRIBUTING 的分支与发版规则。
 
-## 0. 现状（2026-11-04）
+## 0. 现状（2026-12-08）
 
-`main` 是 8.0 开发线。RFC 0005 的 M1–M8 全部完成（§2）。GA 前的 JMH 对比已完成：代码冻结点 #780 对 v6.10.0，RFC 0005 §7 的预算全部满足，见 [jmh-8.0-ga](investigations/jmh-8.0-ga.md)（#783）。下一步是 8.0.0 的预发布（alpha）。维护者决定 8.x **不考虑兼容、不背历史债务**（2026-11-03，RFC 0005 §12）：不提供迁移工具，代码、KDoc 与文档只描述 8.x 的行为。
+`main` 是 8.x 主干（8.0.0 已于 2026-11-08 发布，随后发布了 8.0.1、8.1.0、8.2.0 与 8.2.1；完整发布记录见 [changelog](../wiki/guide/changelog.md)）。RFC 0005 的 M1–M8 全部完成（§2），GA 前的 JMH 对比与复测均满足 RFC 0005 §7 的预算（[jmh-8.0-ga](investigations/jmh-8.0-ga.md)）。8.x 内线格式冻结、兼容性承诺生效；代码、KDoc 与文档只描述 8.x 的行为。
 
 **JMH**
 - 开发期间的切片没有跑对比，GA 前做了一次（上一段）。之后改动命中路径的 PR 按 AGENTS.md 对比上一个版本，方法固定在 `scripts/jmh-compare.sh` 与 architecture.md §14。

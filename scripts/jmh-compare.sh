@@ -21,7 +21,7 @@
 #   - 每次开跑前等待 1 分钟负载低于门槛；按迭代 CV 超限或负载升高超过"自身贡献 + 余量"作废并重试。
 #   - 用锁保证本机同一时间只有一个基准任务（构建也在锁内，避免干扰别人的运行）；不经本脚本的 JMH 进程也会等它结束。
 #
-# 需要 localhost:6379 上的 Redis（Redis 基准）、JDK 17+ 与 python3（只用标准库，以 -S 运行）。
+# 需要 localhost:6379 上的 Redis（Redis 基准）、JDK 21+ 与 python3（只用标准库，以 -S 运行）。
 # 用法见 `scripts/jmh-compare.sh --help`。
 
 # 用 sh / zsh 显式调用时语法不兼容，先拦下来。
@@ -150,13 +150,13 @@ repo_root="$(git rev-parse --show-toplevel)"
 module_dir_in() {
     local src="${1}" dir="${module#:}"
     dir="${dir//://}"
-    if [ -d "${src}/${dir}" ]; then
+    if [ -f "${src}/${dir}/build.gradle.kts" ]; then
         printf '%s' "${dir}"
     else
         printf '%s' "${dir#cocache-}"
     fi
 }
-[ -d "${repo_root}/$(module_dir_in "${repo_root}")" ] || die "模块目录不存在：${repo_root}/$(module_dir_in "${repo_root}")"
+[ -f "${repo_root}/$(module_dir_in "${repo_root}")/build.gradle.kts" ] || die "模块目录不存在：${repo_root}/$(module_dir_in "${repo_root}")"
 
 ncpu="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
 if [ -z "${load_threshold}" ]; then

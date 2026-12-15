@@ -17,7 +17,7 @@ CoCache 8.0 is a clean cutover from 6.x, not a compatible upgrade:
 
 1. **Choose each cache's type.** 6.x had one `Cache` with or without a loader; 8.x has five types, picked by one question: if Redis loses a key, can this process rebuild it on demand? Use the [type map](#types) below, and [Choosing a type](./caches.md#types) when in doubt. A wrong choice is the most serious upgrade mistake: the only copy declared as a `Cache` expires after an hour by default.
 2. **Update the code.** Most API changes are compile errors that point at the fix ([API](#api)). A few changes compile and behave differently: read [those](#behavior) carefully.
-3. **Rewrite the configuration.** Several keys changed meaning or name, and Spring Boot ignores the old ones without a warning ([configuration keys](#configuration)).
+3. **Rewrite the configuration.** Several keys changed meaning or name: unknown keys under `cocache.defaults`, `cocache.overrides` or `cocache.caches` fail startup by default, while other renamed keys (such as `cocache.redis.*`) are ignored by Spring Boot without a warning ([configuration keys](#configuration)).
 4. **Update the Redis ACL** before the first 8.x instance starts ([ACL](#acl)).
 5. **Plan the cold start.** After the cutover every derived cache is empty, and readers load from their sources together. Start instances in batches that your sources can absorb.
 6. **Export what must survive.** Data that only Redis holds (a 6.x `Cache` without a loader, a `SetCache`) is deleted in step 2 of the cutover. If you need it afterwards, export it before, and write it again after, or give the cache a source.
@@ -88,7 +88,7 @@ Most of these fail to compile, which shows you where to change the code.
 
 ## Behavior that changes without a compile error {#behavior}
 
-- **`cocache.defaults.*` sits below the declaration now**, under `cocache.defaults.cache.*` or `cocache.defaults.store.*`. The old `cocache.defaults.<field>` overrode every declaration; Spring Boot now ignores it without a warning. To force a value over declarations, use `cocache.overrides.*` (it only tightens) or `cocache.caches.[name].*` ([configuration keys](#configuration)).
+- **`cocache.defaults.*` sits below the declaration now**, under `cocache.defaults.cache.*` or `cocache.defaults.store.*`. The old `cocache.defaults.<field>` overrode every declaration; leaving it in place now **fails startup** by default (and is ignored with a warning under `cocache.caches-validation: warn`). To force a value over declarations, use `cocache.overrides.*` (it only tightens) or `cocache.caches.[name].*` ([configuration keys](#configuration)).
 - **A `Cache` interface without a matching loader fails startup** unless it declares `source = EXTERNAL`. In 6.x it started without a source.
 - **`lookup` returns `Unknown` instead of throwing.** With `read-failure: throw` (and on a cache without a loader in 6.9+), a failed read made `lookup` throw `CacheReadException`. Now it returns `Lookup.Unknown`. Code that relied on the exception to fail closed, and treats any non-`Present` result as "absent" (`as? Lookup.Present`, an `else` branch), now fails open.
 - **An outcome-unknown `Cache.put` doesn't throw** under the default `invalidate-failure: retry`: it queues an invalidation of the keys instead ([compensated puts](./cache.md#failures)).
@@ -114,7 +114,7 @@ Most of these fail to compile, which shows you where to change the code.
 | `cocache.defaults.key-prefix` | `cocache.key-prefix` | Outside the layering; configuration still wins over the declaration. The 6.x key **fails startup**. Under `cocache.caches-validation: warn` it only warns and the prefix falls back to `cocache:`, so applications that shared one Redis under different prefixes would share keys and invalidation channels |
 | `ttl-forever: true` | `ttl: forever` | |
 | A bare number: seconds under `cocache.defaults` and `cocache.caches` (`ttl: 600`), milliseconds under `cocache.redis` (`command-timeout: 2000`) | `ttl: 10m`, `command-timeout: 2s` | Every duration needs a unit; a bare number fails startup ([durations](./configuration.md#durations)). Annotations stay in seconds |
-| `refresh-window: 0` | `refresh-window: "off"` (or `0s`) | Quote `off`: YAML reads a bare `off` as `false` |
+| `refresh-window: 0` | `refresh-window: "off"` (or `0s`) | Quoting `"off"` is clearer in YAML (YAML reads a bare `off` as `false`, which CoCache also accepts as `off`) |
 | `load-max-concurrent: 0` (unlimited) | `load-max-concurrent: unlimited` | `0` fails startup |
 | `load-async-timeout` | `load-timeout` | Also bounds synchronous followers |
 | `foreign-format` | Removed | |

@@ -20,7 +20,7 @@ scripts/tlc.sh Findings   # 复现已报告的反例，预期失败
 
 `scripts/tlc.sh` 把固定版本的 `tla2tools.jar`（v1.7.4，校验 SHA-256）下载到 `build/tla/`，每个配置的完整输出写到 `build/tla/<配置>.out`。需要 JDK 11 及以上；`TLC_WORKERS`（默认 `auto`）与 `TLC_HEAP`（默认 `4g`）可调。CI 的非阻塞作业 `TLC` 运行全部配置，失败时上传输出。
 
-CI 运行的配置（除 `LateFill` 与 `LivenessReconnect` 外都是 2 个节点、每个节点一个读取者、n1 上有写入方；`VersionedCache` 的配置中 L1 的值、墓碑与 `E` 不到期，见文末的“观察”；带故障的配置不含到期与令牌超时，`MaxNoise = 0`）：
+CI 运行的配置（除 `LateFill` 与 `LivenessReconnect` 外都是 2 个节点、每个节点一个读取者、n1 上有写入方；`VersionedCache` 的配置中 L1 的值、墓碑与 `E` 不到期，见文末的“观察”；多数带故障的配置不含到期与令牌超时，`MaxNoise = 0`，`CacheFaults` 与 `LivenessReconnect` 为 `MaxNoise = 1`）：
 
 | 配置 | 内容 | 检验的性质 | 不同状态数 | 本机耗时 |
 |------|------|------------|-----------|---------|

@@ -45,7 +45,7 @@ Validation chain: when a global layer makes `refresh-window` not less than `loca
 | `cocache.defaults.cache.*` / `cocache.defaults.store.*` | | Global defaults below the declaration |
 | `cocache.overrides.cache.*` / `cocache.overrides.store.*` | | Global overrides that only tighten |
 | `cocache.caches.[name].*` | | Per-cache policy, `unknown-read`, `key-prefix`, `unlock` |
-| `cocache.caches-validation` | `fail` | `fail` or `warn` for a `cocache.caches` name that matches no cache, a per-cache key CoCache doesn't know (such as `ttl-forever`), or a per-cache key that does not apply. An entry naming an unlayered cache always only warns. |
+| `cocache.caches-validation` | `fail` | `fail` or `warn` for a `cocache.caches` name that matches no cache, an unknown key under `cocache.caches.[name]`, `cocache.defaults` or `cocache.overrides` (such as `ttl-forever` or 6.x `cocache.defaults.ttl`), or a per-cache key that does not apply. An entry naming an unlayered cache always only warns. |
 | `cocache.redis.*` | | Redis backend settings |
 | `cocache.spring-cache.require-sync` | `false` | `true` fails startup on a non-sync `@Cacheable` on a CoCache cache |
 | `cocache.spring-cache.degrade-on-error` | `false` | `true`: `DegradingCacheErrorHandler` logs read and write failures on CoCache caches instead of rethrowing them; invalidation failures and other caches go to the previous handler |

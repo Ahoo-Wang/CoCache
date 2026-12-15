@@ -112,7 +112,7 @@ description: CoCache 生产问题的处理手册：陈旧值、命中率骤降�
 
 - Redis 恢复后再次失效被放弃的 key：`DELETE /actuator/cocache/{name}/{key}`，或者 `cache.invalidateAll(keys)`。
 - 想让调用方失败而不是重试，设置 `invalidate-failure: throw`，调用会抛出 `CacheWriteException`。权威类型的删除（`Store.delete` 与 `deleteIfMatch`、`purge`、`SetStore.clear`）与 `VersionedCache.evict` 总是抛出、从不排队：延迟地删除唯一副本可能删掉失败之后写入的值，重试的 `DEL` 会丢掉版本。见[写入时 Redis 故障](../guide/freshness.md#redis-down)。
-- 要调整重试策略，自行声明 `CacheRuntime` bean，用 `RetryPolicy(maxAttempts, initialBackoff, maxBackoff, capacity)` 构建。存在这样的 bean 时，starter 的运行时会退让。
+- 要调整重试策略，声明一个 `CacheRuntimeBuilderCustomizer` bean，用 `RetryPolicy(maxAttempts, initialBackoff, maxBackoff, capacity)` 设置它（见[定制运行时与后端](../guide/configuration.md#customizers)）。
 - 优雅停机，让退出时的重试队列尽量短。
 
 ## Redis 不可用 {#redis-down}

@@ -112,7 +112,7 @@ An invalidation is dropped when its retries run out, the queue is full, or the a
 
 - Invalidate the dropped keys again once Redis is back: `DELETE /actuator/cocache/{name}/{key}`, or `cache.invalidateAll(keys)`.
 - To fail the caller instead of retrying, set `invalidate-failure: throw`. The call then throws `CacheWriteException`. The authoritative types' deletes (`Store.delete` and `deleteIfMatch`, `purge`, `SetStore.clear`) and `VersionedCache.evict` always throw and are never queued: a delayed delete of an only copy could remove a value written after the failure, and a retried `DEL` would drop a version. See [When Redis is down during a write](../guide/freshness.md#redis-down).
-- To change the retry policy, declare your own `CacheRuntime` bean built with `RetryPolicy(maxAttempts, initialBackoff, maxBackoff, capacity)`. The starter's runtime backs off when one exists.
+- To change the retry policy, declare a `CacheRuntimeBuilderCustomizer` bean that sets `RetryPolicy(maxAttempts, initialBackoff, maxBackoff, capacity)` (see [customizing the runtime](../guide/configuration.md#customizers)).
 - Shut instances down gracefully, so the retry queue is short at exit.
 
 ## Redis down {#redis-down}
