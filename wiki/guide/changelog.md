@@ -5,7 +5,55 @@ description: Release history and notable changes for CoCache.
 
 # Changelog
 
-## v8.2.1 (Current) {#v8-2-1}
+## v8.3.0 (Current) {#v8-3-0}
+
+**Module Group:** `me.ahoo.cocache` · Released 2026-12-15 · Minor release adding `Store.getRemoteWithDigest` / `ConditionalGet.Current<V>` and `CacheFailures.recoverTransient` / `recoverTransientCompose`, stopping internal BOM leaks from published library metadata, and bundling fixes across core, Redis, Spring Boot starter, example, docs, and dependencies (#1045–#1060). Backward-compatible API additions only; wire format and channels are unchanged, so 8.3.0 instances can share Redis with 8.2.x, 8.1.x, and 8.0.x instances and be upgraded one at a time.
+
+### Added: `Store.getRemoteWithDigest` and `ConditionalGet.Current<V>` {#v8-3-0-get-remote-with-digest}
+
+- **`ConditionalGet.Current<V>` (`cocache-api`)**: new sealed supertype implemented by `ConditionalGet.Present<V>` and `ConditionalGet.Absent` (excluding `Unchanged`), enabling exhaustive 2-branch Kotlin `when` and Java 21 `switch` expressions while keeping existing 3-branch `ConditionalGet<V>` switches source- and binary-compatible.
+- **`Store.getRemoteWithDigest(key)`**: added across `Store`, `AsyncStore`, `SuspendingStore`, and `@CoCache` interface proxy dispatch so read-modify-write callers can fetch the current L1 value and SHA-256 digest directly without passing `ifNoneMatch = null` to `getIfChanged` or handling an unreachable `Unchanged` branch, preserving capability checks and `CacheReadException` error reporting (`operation = "getRemoteWithDigest"`). See [conditional writes](./store.md#conditional-writes). (#1060)
+
+### Added: `CacheFailures.recoverTransient` and `recoverTransientCompose` {#v8-3-0-recover-transient}
+
+- **`CacheFailures` helpers (`cocache-core`)**: added `recoverTransient` (Kotlin `@JvmSynthetic inline` for sync and `suspend` callers, Java `Supplier` / `Function` for sync callers, and `CompletionStage` for async callers) and `recoverTransientCompose` (async fallback returning `CompletionStage`).
+- **Focused transient recovery**: unwraps `CompletionException` / `ExecutionException` chains before checking `CacheFailures.isTransient`, letting non-transient errors (`Error`, `CancellationException`, `InterruptedException`, `ForeignFormatException`, loader exceptions, etc.) propagate unchanged without broad `catch (Exception)` blocks. See [reading: present, absent, or unknown](./caches.md#unknown). (#1059)
+
+### Changed: published library metadata no longer leaks internal BOMs {#v8-3-0-publication-metadata}
+
+- **Clean `.pom` and `.module` metadata**: stopped exporting `cocache-dependencies` as an `api(platform(...))` dependency of published libraries, so downstream builds no longer inherit `spring-boot-dependencies` or internal test/lint constraints (`fluent-assert-bom`, `mockk`, `lincheck`, `detekt-formatting`, `springdoc`). Each published library dependency now carries its exact resolved version (`kotlin-stdlib` 2.2.21, `kotlinx-coroutines-core` 1.10.2 for Spring Boot 4.0–4.2 compatibility); `cocache-bom` and `cocache-dependencies` publications remain intact.
+- **CI hardening**: extended `-PtestJavaVersion` and JUnit discovery warning enforcement to `:cocache-example:test`, and defaulted Detekt `autoCorrect` to `false` on CI (`true` locally). (#1056)
+
+### Fix: core engine cancellation, metrics, allocations and sub-millisecond durations {#v8-3-0-core}
+
+- **Cancellation and load-metrics ordering**: `ensureNotInterrupted()` now checks coroutine cancellation (`ensureActive()`) before the inline-mode shortcut, and `SourceCalls.guardedLoad` checks it before acquiring concurrency permits or recording load timings; `CoherentEngine.refreshThrough` aborts on post-close fatal failures instead of falling back to `loadThrough`.
+- **`SetEngine` `misses` parity and L2-hit allocations**: aligned `SetEngine` `misses` counting with `CacheMetrics` / `CacheCounters` (per-key L2 misses before coalescing, across sync/async/suspending views and `getAll`), guarded `recordEntryTtl` when `value == null`, and pre-allocated hit-path lambdas reused across views.
+- **Spurious `refreshSkipped` and cleanups**: `FillOutcome.ADVANCED` / `UNKNOWN` entries and sourceless caches no longer schedule `refreshAt` or increment `refreshSkipped`; `SingleFlight.SourceInterrupts.exit(null)` removes the `ThreadLocal`; `CoherentEngine.putsOf` encodes batch values before invoking `ttlOf`; added async versioned reorder/fault simulation coverage in `MultiNodeSimulationTest`. (#1052)
+- **Sub-millisecond `Duration` truncation**: prevented positive sub-millisecond durations from silently truncating to `0 ms` across `RetryPolicy.backoff`, `InvalidationRetrier.schedule`, `SourceCalls.acquirePermit`, `CachePolicy.valueTtl()`, `TtlRules.fillTtl`, engines, and `InMemoryBackend`, while keeping `Duration.ZERO` semantics intact. (#1058)
+
+### Fix: Redis clock skew, sharded heartbeat, eviction check, close paths and `JacksonCodec` {#v8-3-0-redis}
+
+- **Clock-skew-safe lease and refresh preemption**: the `READ` Lua script now checks `not (held >= 0 and held <= ttl)` for `E` leases and `V` refresh tokens so NTP backward jumps or `NaN` timestamps allow safe preemption instead of returning `remaining > lease.ttl`.
+- **Sharded Pub/Sub heartbeat health**: `ShardedInvalidationChannel` now reports unhealthy while active subscriptions remain in `unconfirmed`, recovering once re-acknowledged without disturbing healthy shards.
+- **Single-key `fill` rejection mapping**: single-key `RedisL1Store.fill` now maps synchronous dispatch rejections to `L1RejectedException`, matching `write()`.
+- **Concurrent Cluster `maxmemory-policy` checks and blank-policy rejection**: Cluster upstream nodes are queried concurrently within one `commandTimeout`, and blank policy values are rejected in `maxmemoryPolicyOf()` and `StoreEvictionRisk.assess()`.
+- **Resilient `close()` paths**: `RedisBackend` and `RedisConnections` now close all owned connections, clients, and Netty resources even if an earlier close fails, attaching secondary cleanup failures as suppressed exceptions.
+- **Script and codec efficiency**: `VERSIONED_STATE` reads only the header via `GETRANGE` + `STRLEN`, `RECLAIM` fingerprints hashes with `HKEYS` instead of `HGETALL`, `decodeScalar` preserves `refreshGranted` on truncated format-2 `V`, `Subscription.close()` is idempotent, and `JacksonCodec` pre-caches `ObjectReader`. (#1053)
+
+### Fix: Spring layering, configuration validation, eviction check snapshots and actuator {#v8-3-0-spring}
+
+- **Per-inequality refresh-window clamping (`PolicyLayering`)**: scoped global/per-cache refresh-window conflict checks separately to `{REFRESH_WINDOW, LOCAL_MAX_AGE}` and `{REFRESH_WINDOW, TTL, TTL_JITTER}`, skipped intermediate drafts when no customizers match, and reported/validated transaction-fill keys when `fillModes == null`.
+- **Bind-time validation and relaxed binding**: `CoCacheProperties.caches` now fails fast at bind time on keys differing only in case (`Locale.ROOT`); `storeEvictionCheckInterval` and `invalidateBatchSize > 0` are validated eagerly; `cocache.metrics.local-hits` uses Spring Boot `Binder` for relaxed binding (`local-hits` / `localHits`).
+- **Atomic `StoreEvictionCheck` snapshots and `AnnotatedCacheFactory`**: published eviction verdict state via an immutable atomic `Snapshot` (keeping Redis I/O outside `stateLock`), cleaned up `checkedOnCreation` on failure, avoided eager lazy-codec instantiation during eviction checks, and detected `<K, Versioned<V>>` / `<K, Set<E>>` loaders on authoritative stores.
+- **Actuator and error-handler logging**: `CoCacheEndpoint` converts invalid-key `IllegalArgumentException` to HTTP 400 (`InvalidEndpointRequestException`) instead of 500; `DegradingCacheErrorHandler` always logs at `WARN` (attaching stack traces at `WARN` when `DEBUG` is enabled). (#1055)
+
+### Improved: example WebFlux controllers, documentation and dependencies {#v8-3-0-misc}
+
+- **Non-blocking example controllers**: migrated `cocache-example` WebFlux controllers to non-blocking `suspending()` views / `Mono` `@Cacheable` and unified example caches on the default `cocache:` `keyPrefix`. (#1057)
+- **Documentation, skills, TLA+ spec and `jmh-compare.sh`**: synchronized wiki (EN + ZH), `docs/architecture.md`, agent skills, TCK KDoc, and `docs/spec/CoCache.tla`, and hardened `scripts/jmh-compare.sh` module resolution. (#1054)
+- **Dependency updates**: updated `org.graalvm.buildtools.native` to `1.1.21`, `org.jetbrains.dokka` to `2.3.1`, and `renovatebot/github-action` to `v48.0.2`. (#1045, #1046, #1048)
+
+## v8.2.1 {#v8-2-1}
 
 **Module Group:** `me.ahoo.cocache` · Patch release with 23 bug fixes across core, Redis and Spring integration (#1040–#1043), plus dependency updates. No API, wire format or channel changes, so 8.2.1 instances can share Redis with 8.2.0, 8.1.x and 8.0.x instances and be upgraded one at a time.
 
