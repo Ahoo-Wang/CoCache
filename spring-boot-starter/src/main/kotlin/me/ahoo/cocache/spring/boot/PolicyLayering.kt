@@ -91,13 +91,16 @@ internal class PolicyLayering(
             }
             pin()
             applyDefaults(defaults)
-            // 定制器之前要先构建一次策略：defaults 引起的窗口冲突只为这次构建暂时关闭窗口，定制器之后恢复（#996）。是否夹紧或失败
-            // 只在全部层之后决定（下面的 clampRefreshWindow）：之后的层（caches.[name] 的 local-max-age，或 unlock 之后关闭窗口）
-            // 可能消除这个冲突，中间结论不能提前让合法的最终配置失败，也不能提前关掉窗口
-            val suspended = suspendConflictingWindow()
-            adapter.applyDraft(builder, draft)
-            applyCustomizers()
-            suspended?.let(::resumeWindow)
+            val matchingCustomizers = customizers.filter { it.supports(name) }
+            if (matchingCustomizers.isNotEmpty()) {
+                // 定制器之前要先构建一次策略：defaults 引起的窗口冲突只为这次构建暂时关闭窗口，定制器之后恢复（#996）。是否夹紧或失败
+                // 只在全部层之后决定（下面的 clampRefreshWindow）：之后的层（caches.[name] 的 local-max-age，或 unlock 之后关闭窗口）
+                // 可能消除这个冲突，中间结论不能提前让合法的最终配置失败，也不能提前关掉窗口
+                val suspended = suspendConflictingWindow()
+                adapter.applyDraft(builder, draft)
+                applyCustomizers(matchingCustomizers)
+                suspended?.let(::resumeWindow)
+            }
             applyOverrides(overrides)
             val unlocked = applyCacheLayer()
             applyKeyPrefix(unlocked)
@@ -182,8 +185,8 @@ internal class PolicyLayering(
             else -> field.categoryFor(apiType) != Category.SEMANTIC_LIFETIME
         }
 
-        private fun applyCustomizers() {
-            customizers.filter { it.supports(name) }.forEach { customizer ->
+        private fun applyCustomizers(matching: List<CacheSpecCustomizer>) {
+            matching.forEach { customizer ->
                 val before = adapter.draftOf(builder)
                 val layoutBefore = adapter.layout(builder)
                 adapter.customize(builder, customizer)
@@ -385,14 +388,26 @@ internal class PolicyLayering(
             val window = (draft[PolicyField.REFRESH_WINDOW] as? RefreshWindow.Of)?.duration ?: return
             val localMaxAge = draft[PolicyField.LOCAL_MAX_AGE]
             val ttl = draft[PolicyField.TTL].toDuration()
-            val conflicting = windowConflicts()
-            val involved =
-                listOf(PolicyField.REFRESH_WINDOW, PolicyField.LOCAL_MAX_AGE, PolicyField.TTL, PolicyField.TTL_JITTER)
-            val layers = involved.mapNotNull { sources[it]?.first }
-            val global = layers.any { it == Source.DEFAULTS || it == Source.OVERRIDES }
-            // 冲突牵涉 caches.[name] 写出的字段时不夹紧：按缓存的层引起的冲突照常启动失败（U10）
-            val perCache = layers.any { it == Source.CACHES || it == Source.UNLOCKED }
-            if (conflicting && global && !perCache) {
+            val violated = buildList {
+                if (window >= localMaxAge) {
+                    add(listOf(PolicyField.REFRESH_WINDOW, PolicyField.LOCAL_MAX_AGE))
+                }
+                if (ttl != null && window >= ttl - minOf(draft[PolicyField.TTL_JITTER], ttl.dividedBy(2))) {
+                    add(listOf(PolicyField.REFRESH_WINDOW, PolicyField.TTL, PolicyField.TTL_JITTER))
+                }
+            }
+            if (violated.isEmpty()) {
+                return
+            }
+            // 按实际违背的不等式分别检查来源：与该不等式无关的字段（如 caches.[name].ttl 相对 local-max-age 冲突）
+            // 不阻止全局覆盖夹紧，也不让无关的全局默认值掩盖定制器或 caches.[name] 引起的冲突（U10）
+            val clampable = violated.all { involved ->
+                val layers = involved.mapNotNull { sources[it]?.first }
+                val global = layers.any { it == Source.DEFAULTS || it == Source.OVERRIDES }
+                val perCache = layers.any { it == Source.CACHES || it == Source.UNLOCKED }
+                global && !perCache
+            }
+            if (clampable) {
                 val (windowSource, windowDetail) = sources.getValue(PolicyField.REFRESH_WINDOW)
                 require(windowSource != Source.LOCKED) {
                     "Cache[$name] - refresh-window[$window] is $windowDetail, so it can't be turned off, but a global layer " +
@@ -409,33 +424,39 @@ internal class PolicyLayering(
         }
 
         /**
-         * 写事务内回源的两个机制：返回报告的条目与生效值（没有 spring-tx 时都没有），生效值由调用方按报告暂存到 [fillModes]。它们作用于派生副本的回源，
-         * 包括外部来源的 `Cache` 上按调用给出 loader 的 `get(key, loader)`（Spring Cache 的 `sync = true`）；权威副本没有回源，
-         * 全局层跳过这两个键，`caches.[name]` 中的按 `caches-validation` 处理。
+         * 写事务内回源的两个机制：返回报告的条目与生效值（没有 spring-tx 或应用自定义了 `FillObserver` 时都没有），生效值由调用方按报告暂存到
+         * [fillModes]。它们作用于派生副本的回源，包括外部来源的 `Cache` 上按调用给出 loader 的 `get(key, loader)`
+         * （Spring Cache 的 `sync = true`）；权威副本没有回源，或没有事务回源模式（[fillModes] 为 `null`）时，
+         * 全局层跳过这两个键并写入报告，`caches.[name]` 中的按 `caches-validation` 处理。
          */
         private fun applyFillModes(): Pair<List<PolicyReport.Entry>, TransactionalFillModes.Mode?> {
             if (store) {
-                FILL_FIELDS.forEach { field ->
-                    field.read(
-                        defaults.layer
-                    )?.let { skip("${defaults.path}.${field.key}", defaults.path, notApplicable()) }
-                    field.read(
-                        overrides.layer
-                    )?.let { skip("${overrides.path}.${field.key}", overrides.path, notApplicable()) }
-                    perCache?.let { section ->
-                        field.read(
-                            section.layer
-                        )?.let { invalid("${section.path}.${field.key} doesn't apply to ${describeType()}") }
-                    }
-                }
+                rejectFillFields(notApplicable(), "doesn't apply to ${describeType()}")
+                return emptyList<PolicyReport.Entry>() to null
+            }
+            if (fillModes == null) {
+                rejectFillFields(NO_TRANSACTIONAL_FILL_OBSERVER, NO_TRANSACTIONAL_FILL_OBSERVER)
                 return emptyList<PolicyReport.Entry>() to null
             }
             val rollback = layerFill(INVALIDATE_FILLS_ON_ROLLBACK, defaults.layer, overrides.layer, perCache?.layer)
             val mode = layerFill(FILL_IN_TRANSACTION, defaults.layer, overrides.layer, perCache?.layer)
-            if (fillModes == null) {
-                return emptyList<PolicyReport.Entry>() to null
-            }
             return listOf(rollback.second, mode.second) to TransactionalFillModes.Mode(rollback.first, mode.first)
+        }
+
+        private fun rejectFillFields(globalReason: String, perCacheReason: String) {
+            FILL_FIELDS.forEach { field ->
+                field.read(
+                    defaults.layer
+                )?.let { skip("${defaults.path}.${field.key}", defaults.path, globalReason) }
+                field.read(
+                    overrides.layer
+                )?.let { skip("${overrides.path}.${field.key}", overrides.path, globalReason) }
+                perCache?.let { section ->
+                    field.read(
+                        section.layer
+                    )?.let { invalid("${section.path}.${field.key} $perCacheReason") }
+                }
+            }
         }
 
         private fun <T : Any> layerFill(
@@ -526,6 +547,8 @@ internal class PolicyLayering(
     private companion object {
         private val log = LogFactory.getLog(PolicyLayering::class.java)
         private const val GLOBAL_KEY_PREFIX = "${CoCacheProperties.PREFIX}.key-prefix"
+        private const val NO_TRANSACTIONAL_FILL_OBSERVER =
+            "requires spring-tx and the starter's transactional FillObserver"
         private const val NOT_ALLOWED_IN_OVERRIDES =
             "not allowed in ${CoCacheProperties.PREFIX}.overrides: only staleness bounds, read-failure, fill-in-transaction and invalidate-fills-on-rollback tighten"
 

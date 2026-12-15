@@ -24,6 +24,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties
 import org.springframework.boot.context.properties.bind.ConstructorBinding
 import org.springframework.boot.context.properties.bind.DefaultValue
 import java.time.Duration
+import java.util.Locale
 
 /**
  * CoCache 配置（`cocache.*`）。策略按字段分层（RFC 0005 §4.8），由低到高：
@@ -113,6 +114,17 @@ data class CoCacheProperties @ConstructorBinding constructor(
     private val defaultSections = sectionsOf("$PREFIX.defaults", defaults)
     private val overrideSections = sectionsOf("$PREFIX.overrides", overrides)
 
+    init {
+        // 缓存名不区分大小写（环境变量绑定为小写）：只差大小写的多个键（如 YAML 的 UserCache 与环境变量的 usercache）
+        // 若直接静默取精确匹配会丢弃环境变量覆盖，绑定时立即报错
+        val collisions = caches.keys.groupBy { it.lowercase(Locale.ROOT) }.values.filter { it.size > 1 }
+        require(collisions.isEmpty()) {
+            val groups = collisions.joinToString(", ") { it.sorted().toString() }
+            "$PREFIX.caches contains keys that differ only in case: $groups. " +
+                "Cache names are matched case-insensitively; use one spelling per cache."
+        }
+    }
+
     // 路径带方括号（`cocache.caches.[name]`）：提示中给出的键原样可写，名称含点时也是同一个缓存
     private val cacheSections: Map<String, Section> =
         caches.mapValues { (name, properties) -> Section("$PREFIX.caches.[$name]", properties) }
@@ -149,7 +161,7 @@ data class CoCacheProperties @ConstructorBinding constructor(
     }
 
     /**
-     * 按缓存名查找 `cocache.caches.[name]`：先精确匹配，再忽略大小写匹配（环境变量绑定的 key 是小写）。
+     * 按缓存名忽略大小写查找 `cocache.caches.[name]`（环境变量绑定的 key 是小写；构造时已拒绝只差大小写的重名键）。
      * 返回配置中的名称与条目。
      */
     fun cacheProperties(cacheName: String): Pair<String, PolicyProperties>? {
@@ -383,7 +395,17 @@ data class CoCacheProperties @ConstructorBinding constructor(
          */
         internal val heartbeatDuration: Duration = ConfigValues.positiveDuration("$PREFIX.redis.heartbeat", heartbeat)
 
+        /**
+         * 解析后的 [storeEvictionCheckInterval]（绑定时解析并校验，不依赖是否启用 Redis 后端）。
+         */
+        internal val storeEvictionCheckIntervalDuration: Duration? = storeEvictionCheckInterval?.let {
+            ConfigValues.positiveDuration("$PREFIX.redis.store-eviction-check-interval", it)
+        }
+
         init {
+            require(invalidateBatchSize > 0) {
+                "$PREFIX.redis.invalidate-batch-size[$invalidateBatchSize] must be positive."
+            }
             require(commandHeartbeatFailures >= 0) {
                 "$PREFIX.redis.command-heartbeat-failures[$commandHeartbeatFailures] must not be negative."
             }

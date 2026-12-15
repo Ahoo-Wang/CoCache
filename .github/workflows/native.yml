@@ -23,7 +23,7 @@ on:
       - '*/src/main/**'
       - 'example/**'
       - 'gradle/**'
-      - '*.gradle.kts'
+      - '**/*.gradle.kts'
       - '.github/scripts/smoke-example.sh'
       - '.github/workflows/native.yml'
   release:

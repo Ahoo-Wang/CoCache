@@ -213,6 +213,35 @@ class TransactionalFillTest {
             assertThat(context).doesNotHaveBean(TransactionalFillModes::class.java)
             fillEntries(context, "account").assert().isEmpty()
         }
+        // 缺陷复现：自定义 FillObserver 使 fillModes 为 null 时，全局层的两个键记入 skipped，caches.[name] 的按 caches-validation 处理
+        runner.withUserConfiguration(OwnObserverConfig::class.java)
+            .withPropertyValues(
+                "cocache.defaults.cache.fill-in-transaction=allow",
+                "cocache.overrides.cache.invalidate-fills-on-rollback=true",
+            )
+            .run { context ->
+                assertThat(context).hasNotFailed()
+                val report = requireNotNull(requireNotNull(runtime(context).admin("account")).policyReport)
+                report.skipped.map { it.key }.assert().containsExactlyInAnyOrder(
+                    "cocache.defaults.cache.fill-in-transaction",
+                    "cocache.overrides.cache.invalidate-fills-on-rollback",
+                )
+            }
+        runner.withUserConfiguration(OwnObserverConfig::class.java)
+            .withPropertyValues("cocache.caches.account.fill-in-transaction=allow")
+            .run { context ->
+                assertThat(context).hasFailed()
+                context.startupFailure.assert()
+                    .hasStackTraceContaining("cocache.caches.[account].fill-in-transaction")
+            }
+        runner.withUserConfiguration(OwnObserverConfig::class.java)
+            .withPropertyValues(
+                "cocache.caches-validation=warn",
+                "cocache.caches.account.fill-in-transaction=allow",
+            )
+            .run { context ->
+                assertThat(context).hasNotFailed()
+            }
     }
 
     /**

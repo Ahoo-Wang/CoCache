@@ -13,6 +13,10 @@
 
 package me.ahoo.cocache.spring.boot
 
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import kotlinx.coroutines.runBlocking
 import me.ahoo.cocache.api.AsyncCacheLoader
 import me.ahoo.cocache.api.AsyncStore
@@ -23,6 +27,7 @@ import me.ahoo.cocache.api.ReadableCache
 import me.ahoo.cocache.api.SetStore
 import me.ahoo.cocache.api.Store
 import me.ahoo.cocache.api.SuspendingCache
+import me.ahoo.cocache.api.Versioned
 import me.ahoo.cocache.api.VersionedCache
 import me.ahoo.cocache.api.VersionedStore
 import me.ahoo.cocache.api.annotation.CaffeineCache
@@ -45,6 +50,7 @@ import me.ahoo.cocache.test.Suspending
 import me.ahoo.test.asserts.assert
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import org.slf4j.LoggerFactory
 import org.springframework.boot.autoconfigure.AutoConfigurations
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
 import org.springframework.context.annotation.Bean
@@ -977,6 +983,50 @@ class AnnotatedCacheTest {
                 store.put("k", User("k", "name-k"))
                 store["k"].assert().isEqualTo(User("k", "name-k"))
             }
+    }
+
+    @CoCache(name = "WarnedVersionedStore")
+    interface WarnedVersionedStore : VersionedStore<String, String>
+
+    @CoCache(name = "WarnedSetStore")
+    interface WarnedSetStore : SetStore<String, String>
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableCoCache(caches = [WarnedVersionedStore::class, WarnedSetStore::class])
+    class MatchingLoadersForStoresConfig {
+        @Bean(destroyMethod = "close")
+        fun backend(): CoherenceBackend = InMemoryBackend()
+
+        @Bean
+        fun versionedLoader(): CacheLoader<String, Versioned<String>> = CacheLoader { Versioned(it, 1) }
+
+        @Bean
+        fun setLoader(): CacheLoader<String, Set<String>> = CacheLoader { setOf(it) }
+    }
+
+    /**
+     * 缺陷复现：`VersionedStore<K, V>` 匹配 `CacheLoader<K, Versioned<V>>` 并建议改用 `VersionedCache`；
+     * `SetStore<K, E>` 匹配 `CacheLoader<K, Set<E>>` 并建议改用 `Cache<K, Set<E>>`。
+     */
+    @Test
+    fun versionedStoreAndSetStoreWarnWhenMatchingLoaderBeansExist() {
+        val logger = LoggerFactory.getLogger(AnnotatedCacheFactory::class.java) as Logger
+        val appender = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(appender)
+        try {
+            runner.withUserConfiguration(MatchingLoadersForStoresConfig::class.java).run { context ->
+                assertThat(context).hasNotFailed()
+                context.getBean(WarnedVersionedStore::class.java)
+                context.getBean(WarnedSetStore::class.java)
+            }
+        } finally {
+            logger.detachAppender(appender)
+        }
+        val warnings = appender.list.filter { it.level == Level.WARN }.map { it.formattedMessage }
+        warnings.any { it.contains("VersionedStore") && it.contains("versionedLoader") && it.contains("VersionedCache") }
+            .assert().withFailMessage { warnings.toString() }.isTrue()
+        warnings.any { it.contains("SetStore") && it.contains("setLoader") && it.contains("Cache<K, Set<E>>") }
+            .assert().withFailMessage { warnings.toString() }.isTrue()
     }
 
     private fun assertNamedCodec(candidate: ApplicationContextRunner) {
