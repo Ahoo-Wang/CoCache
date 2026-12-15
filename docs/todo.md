@@ -34,7 +34,7 @@
        - [x] 某些主机不创建的缓存（如只在控制面创建的）的 `cocache.caches.[name]` 配置在默认的 `caches-validation: fail` 下让其它主机启动失败：配置页已说明用 `warn`，由 CoSec 在自己的文档中说明，CoCache 不改。
      - Wow 在 rc.1 上试用发现的（2026-11-07），两条低优先级建议：
        - [x] `CacheNameContributor` 在 starter 中，而在运行时创建缓存的库（如 wow-cocache）只依赖 `cocache-core`：GA 前移到不依赖 Boot 的 `cocache-spring`（`me.ahoo.cocache.spring.CacheNameContributor`），starter 照常读取（不兼容，只改导入）。
-       - [ ] `CacheFailures.isTransient` 要求调用方先宽泛地捕获 `RuntimeException`，detekt 的 `TooGenericExceptionCaught` 会报：公共父类型表达不了“cause 是 `ForeignFormatException` 时不是暂时失败”，不加；接收读取与回退的辅助函数是纯新增，维护者决定（2026-11-07）GA 之后再定，Wow 用带理由的 `@Suppress`。
+       - [x] `CacheFailures.isTransient` 要求调用方先宽泛地捕获 `RuntimeException`，detekt 的 `TooGenericExceptionCaught` 会报：公共父类型表达不了“cause 是 `ForeignFormatException` 时不是暂时失败”，不加；已在 `CacheFailures` 新增 `recoverTransient`（Kotlin 内联同时覆盖同步与 `suspend`、Java 同步 `Supplier`/`Function`、异步 `CompletionStage`）与 `recoverTransientCompose`。
      - CoSec 在 rc.1 上试用发现的（2026-11-07）：
        - [x] 驱逐检查只看策略的 `ttl`：写入时给出 `ttl`（`put(key, value, ttl)`、`putIfMatch(…, ttl)` 等）或 spec 的 `ttlOf` 写出的 key 带过期时间，`volatile-*` 却被判为安全（CoSec 的吊销表；在真 Redis 上复现）。维护者决定（2026-11-07）按运行时记录：引擎记下本实例第一次观察到的按条目寿命：本实例的写入，或从 L1 读到带剩余寿命的值，只读的实例也由此得知（CoSec 补充指出：数据面实例只读吊销表；`CacheAdmin.observedEntryTtl`），`StoreEvictionRisk` 计入，starter 的健康检查不访问 Redis 就计入并告警。
        - [x] pin 的拒绝提示（#966：每缓存路径一律带方括号，固定值按配置的写法给出）：值写成枚举名（`THROW`）而不是配置值（`throw`）；路径 `cocache.caches.PolicySnapshotCache.unlock` 不带方括号，名称含点时不是有效的配置键。
