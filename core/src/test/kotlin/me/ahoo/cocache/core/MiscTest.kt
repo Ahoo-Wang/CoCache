@@ -170,6 +170,27 @@ class MiscTest {
         val fixed = RetryPolicy(initialBackoff = Duration.ofSeconds(5), maxBackoff = Duration.ofSeconds(5))
         fixed.backoff(1).assert().isEqualTo(Duration.ofSeconds(5))
         fixed.backoff(31).assert().isEqualTo(Duration.ofSeconds(5))
+
+        // 亚毫秒初始退避不能因 toMillis 截断为 0 而永远返回 Duration.ZERO
+        val subMillis = RetryPolicy(initialBackoff = Duration.ofNanos(500_000), maxBackoff = Duration.ofMillis(10))
+        subMillis.backoff(1).assert().isEqualTo(Duration.ofNanos(500_000))
+        subMillis.backoff(2).assert().isEqualTo(Duration.ofMillis(1))
+        subMillis.backoff(3).assert().isEqualTo(Duration.ofMillis(2))
+        subMillis.backoff(4).assert().isEqualTo(Duration.ofMillis(4))
+        subMillis.backoff(5).assert().isEqualTo(Duration.ofMillis(8))
+        subMillis.backoff(6).assert().isEqualTo(Duration.ofMillis(10))
+
+        val subMillisCapped = RetryPolicy(
+            initialBackoff = Duration.ofNanos(500_000),
+            maxBackoff = Duration.ofNanos(800_000),
+        )
+        subMillisCapped.backoff(1).assert().isEqualTo(Duration.ofNanos(500_000))
+        subMillisCapped.backoff(2).assert().isEqualTo(Duration.ofNanos(800_000))
+
+        val tinyStart = RetryPolicy(initialBackoff = Duration.ofNanos(1), maxBackoff = Duration.ofSeconds(10))
+        tinyStart.backoff(1).assert().isEqualTo(Duration.ofNanos(1))
+        tinyStart.backoff(35).assert().isEqualTo(Duration.ofSeconds(10))
+        tinyStart.backoff(100).assert().isEqualTo(Duration.ofSeconds(10))
         fun fails(
             block: () -> Any
         ) = runCatching(block).exceptionOrNull().assert().isInstanceOf(IllegalArgumentException::class.java)

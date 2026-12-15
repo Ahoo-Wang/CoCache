@@ -56,6 +56,7 @@ import me.ahoo.cocache.core.internal.runsInline
 import me.ahoo.cocache.core.internal.uncancellable
 import me.ahoo.cocache.core.policy.CachePolicy
 import me.ahoo.cocache.core.policy.UnknownReadMode
+import me.ahoo.cocache.core.policy.toPositiveMillis
 import me.ahoo.cocache.core.proxy.CacheProxies
 import java.time.Duration
 import java.time.Instant
@@ -386,8 +387,8 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
      * 不设刷新点、不计入 `refreshSkipped`。
      */
     protected fun transientEntry(value: V?, ttl: Duration?, maxAge: Duration, since: Long): LocalEntry<V> {
-        val remoteExpiresAt = ttl?.let { since + it.toMillis() } ?: FOREVER
-        val expiresAt = minOf(remoteExpiresAt, since + maxAge.toMillis())
+        val remoteExpiresAt = ttl?.let { since + it.toPositiveMillis() } ?: FOREVER
+        val expiresAt = minOf(remoteExpiresAt, since + maxAge.toPositiveMillis())
         return LocalEntry(value, expiresAt)
     }
 
@@ -425,8 +426,8 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
     ): LocalEntry<V> {
         val now = clock.nowMillis()
         val base = if (since == NOW) now else since
-        val remoteExpiresAt = ttl?.let { base + it.toMillis() } ?: FOREVER
-        val expiresAt = minOf(remoteExpiresAt, base + maxAge.toMillis())
+        val remoteExpiresAt = ttl?.let { base + it.toPositiveMillis() } ?: FOREVER
+        val expiresAt = minOf(remoteExpiresAt, base + maxAge.toPositiveMillis())
         // 带版本的墓碑（Versioned(null, v)）在引擎中非 null，但对用户是不存在（shownValueOf 为 null），不参与提前刷新
         val present = value != null && shownValueOf(value) != null
         val refreshAt = if (supportsRefreshAhead && present && refreshable) {
@@ -455,7 +456,7 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
         if (window == null || remoteExpiresAt == FOREVER) {
             return FOREVER
         }
-        val refreshAt = remoteExpiresAt - window.toMillis()
+        val refreshAt = remoteExpiresAt - window.toPositiveMillis()
         if (refreshAt > now) {
             return refreshAt
         }
@@ -809,7 +810,7 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
             return
         }
         val now = clock.nowMillis()
-        val until = now + policy.localMaxAge.toMillis()
+        val until = now + policy.localMaxAge.toPositiveMillis()
         storageKeys.forEach { ownFrames.merge(localKeyOf(it), until, ::maxOf) }
         if (ownFrames.size > MAX_OWN_FRAMES) {
             ownFrames.entries.removeIf { it.value <= now }

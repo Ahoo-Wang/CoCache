@@ -16,6 +16,7 @@ package me.ahoo.cocache.core.engine
 import me.ahoo.cocache.api.CacheReadException
 import me.ahoo.cocache.api.Lookup
 import me.ahoo.cocache.api.spi.L1Read
+import me.ahoo.cocache.core.policy.toPositiveMillis
 import java.time.Instant
 import java.util.concurrent.CancellationException
 
@@ -68,7 +69,7 @@ internal class RemoteLookups<K : Any, E : Any, V : Any>(
             is HitOutcome.Corrupt -> throw unreadable(storageKey, hit, outcome.error)
             is HitOutcome.Decoded -> outcome.value?.let(valueOf)
         }
-        val expiresAt = hit.ttl?.let { Instant.ofEpochMilli(readAt + it.toMillis()) }
+        val expiresAt = hit.ttl?.let { Instant.ofEpochMilli(readAt + it.toPositiveMillis()) }
         if (value != null) {
             engine.observeRemoteTtl(hit.ttl)
         }

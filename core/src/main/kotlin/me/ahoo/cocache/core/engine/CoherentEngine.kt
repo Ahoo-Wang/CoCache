@@ -44,6 +44,7 @@ import me.ahoo.cocache.core.internal.uncancellable
 import me.ahoo.cocache.core.policy.InvalidateFailureMode
 import me.ahoo.cocache.core.policy.ReadFailureMode
 import me.ahoo.cocache.core.policy.boundedTtl
+import me.ahoo.cocache.core.policy.toPositiveMillis
 import java.time.Duration
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
@@ -285,7 +286,7 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
     private fun filteredEntry(localKey: String): LocalEntry<V>? {
         if (keyFilter?.notExist(localKey) == true) {
             metrics.filtered()
-            return LocalEntry(null, clock.nowMillis() + policy.absentTtl.toMillis())
+            return LocalEntry(null, clock.nowMillis() + policy.absentTtl.toPositiveMillis())
         }
         metrics.miss()
         return null
@@ -1525,7 +1526,7 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
             }
             return RefreshStep.Refill(value, read.ttl, readAt, content.refreshable(read.envelope))
         }
-        return RefreshStep.LoadWithToken(read, read.ttl?.let { readAt + it.toMillis() } ?: FOREVER)
+        return RefreshStep.LoadWithToken(read, read.ttl?.let { readAt + it.toPositiveMillis() } ?: FOREVER)
     }
 
     /**

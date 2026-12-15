@@ -55,7 +55,7 @@ internal class TtlRules<K : Any, V : Any>(
      */
     fun fillTtl(key: K, value: V?): Duration? {
         if (value == null) {
-            return policy.absentTtl
+            return policy.absentTtl.boundedTtl()
         }
         if (format.isTombstone(value)) {
             return policy.tombstoneTtl()?.boundedTtl()
