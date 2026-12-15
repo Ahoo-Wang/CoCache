@@ -272,7 +272,20 @@ class CachePolicyTest {
         Duration.ofSeconds(Long.MAX_VALUE).boundedTtl().assert().isEqualTo(MAX_DURATION)
         Duration.ZERO.boundedTtl().assert().isEqualTo(Duration.ofMillis(1))
         Duration.ofSeconds(-5).boundedTtl().assert().isEqualTo(Duration.ofMillis(1))
+        Duration.ofNanos(500_000).boundedTtl().assert().isEqualTo(Duration.ofMillis(1))
         Duration.ofSeconds(5).boundedTtl().assert().isEqualTo(Duration.ofSeconds(5))
+    }
+
+    @Test
+    fun subMillisecondValueTtlIsAtLeastOneMillisAndToPositiveMillisPreservesZeroAndNegative() {
+        CachePolicy(ttl = Duration.ofNanos(500_000), ttlJitter = Duration.ZERO)
+            .valueTtl().assert().isEqualTo(Duration.ofMillis(1))
+        Duration.ofNanos(1).toPositiveMillis().assert().isEqualTo(1L)
+        Duration.ofNanos(500_000).toPositiveMillis().assert().isEqualTo(1L)
+        Duration.ofMillis(1).toPositiveMillis().assert().isEqualTo(1L)
+        Duration.ofMillis(5).toPositiveMillis().assert().isEqualTo(5L)
+        Duration.ZERO.toPositiveMillis().assert().isEqualTo(0L)
+        Duration.ofMillis(-3).toPositiveMillis().assert().isEqualTo(-3L)
     }
 
     @Test

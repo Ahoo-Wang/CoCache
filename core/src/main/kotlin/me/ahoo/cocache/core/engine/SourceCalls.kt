@@ -221,7 +221,7 @@ internal class SourceCalls<K : Any, V : Any>(
         if (semaphore.tryAcquire()) {
             return
         }
-        val acquired = withTimeoutOrNull(load.acquireTimeout.toMillis()) {
+        val acquired = withTimeoutOrNull(load.acquireTimeout.toNanos().nanoseconds) {
             semaphore.acquire()
             true
         }
