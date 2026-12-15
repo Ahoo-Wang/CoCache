@@ -136,6 +136,9 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
      */
     private val source: AsyncSource<K, V>? = spec.source
 
+    override val supportsRefreshAhead: Boolean
+        get() = source != null
+
     /**
      * 协程核心的数据源（预先分配，未命中路径不再为它们分配）：未命中加载与提前刷新只在回源观测的操作类型上不同。
      */
@@ -773,11 +776,11 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
         refreshable: Boolean = true
     ): LocalEntry<V> {
         if (outcome == FillOutcome.ADVANCED) {
-            return localEntry(value, ttl, policy.localMaxAge, since = filledAt)
+            return transientEntry(value, ttl, policy.localMaxAge, since = filledAt)
         }
         if (outcome == FillOutcome.UNKNOWN) {
             metrics.fillRejected()
-            return localEntry(value, ttl, policy.degradedLocalMaxAge, since = filledAt)
+            return transientEntry(value, ttl, policy.degradedLocalMaxAge, since = filledAt)
         }
         val filled = outcome == FillOutcome.FILLED
         if (token != null && !filled) {
@@ -1481,9 +1484,8 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
         val readAt = clock.nowMillis()
         val read = try {
             readRemote(storageKey, null, RefreshRequest(window, token, policy.lease.ttl))
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
+            rethrowIfFatal(e)
             onRemoteFailure("read", storageKey, e)
             return loadThrough(key, storageKey, source)
         }
@@ -1616,8 +1618,9 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
     private inline fun putsOf(entries: Map<K, V>, ttlOf: (K, V) -> Duration?): List<Put> {
         val latest = LinkedHashMap<String, Map.Entry<K, V>>(entries.size)
         entries.entries.forEach { latest[storageKey(it.key)] = it }
+        val encoded = latest.mapValues { (_, entry) -> content.encode(entry.value) }
         return latest.map { (storageKey, entry) ->
-            Put(storageKey, content.encode(entry.value), ttlOf(entry.key, entry.value)?.boundedTtl())
+            Put(storageKey, encoded.getValue(storageKey), ttlOf(entry.key, entry.value)?.boundedTtl())
         }
     }
 

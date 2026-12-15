@@ -470,9 +470,15 @@ private object SourceInterrupts {
     fun enter(): ArrayList<Throwable>? = current.get().also { current.set(NONE) }
 
     /**
-     * 结束一次同步加载的记录，换回外层的 [outer]。
+     * 结束一次同步加载的记录，换回外层的 [outer]；没有外层时清理线程局部条目。
      */
-    fun exit(outer: ArrayList<Throwable>?) = current.set(outer)
+    fun exit(outer: ArrayList<Throwable>?) {
+        if (outer == null) {
+            current.remove()
+        } else {
+            current.set(outer)
+        }
+    }
 
     fun mark(error: Throwable) {
         val marked = current.get() ?: return

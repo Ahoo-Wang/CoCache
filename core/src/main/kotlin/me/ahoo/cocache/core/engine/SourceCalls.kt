@@ -196,6 +196,7 @@ internal class SourceCalls<K : Any, V : Any>(
      * 回源并发上限（只计 leader）、耗时统计与回源观测，只包住回源调用本身。许可在回源结束时恰好归还一次（含失败、取消）。
      */
     private suspend fun <R> guardedLoad(operation: LoadOperation, keyCount: Int, block: suspend () -> R): R {
+        ensureNotInterrupted()
         val semaphore = permits
         semaphore?.let { acquirePermit(it) }
         try {

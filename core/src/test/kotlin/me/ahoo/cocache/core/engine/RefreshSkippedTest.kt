@@ -15,6 +15,7 @@ package me.ahoo.cocache.core.engine
 
 import me.ahoo.cocache.api.Cache
 import me.ahoo.cocache.api.CacheLoader
+import me.ahoo.cocache.api.Versioned
 import me.ahoo.cocache.api.spi.Keyspace
 import me.ahoo.cocache.api.spi.L1Read
 import me.ahoo.cocache.api.spi.NodeId
@@ -23,10 +24,13 @@ import me.ahoo.cocache.api.spi.Token
 import me.ahoo.cocache.core.CacheMetrics
 import me.ahoo.cocache.core.CacheRuntime
 import me.ahoo.cocache.core.CacheSpec
+import me.ahoo.cocache.core.TtlFunction
 import me.ahoo.cocache.core.cacheSpec
 import me.ahoo.cocache.core.clock.ManualClock
 import me.ahoo.cocache.core.codec.StringCodec
 import me.ahoo.cocache.core.memory.InMemoryBackend
+import me.ahoo.cocache.core.versionedCacheSpec
+import me.ahoo.cocache.test.HookedBackend
 import me.ahoo.cocache.test.Suspending
 import me.ahoo.test.asserts.assert
 import org.junit.jupiter.api.AfterEach
@@ -104,6 +108,75 @@ class RefreshSkippedTest {
         cache["short"].assert().isEqualTo("s")
         metrics().refreshes.assert().isZero()
         metrics().refreshSkipped.assert().isEqualTo(1)
+    }
+
+    /**
+     * `FillOutcome.ADVANCED` 与 `FillOutcome.UNKNOWN` 都不写入 L2，即使 TTL 不长于刷新窗口也不应计入 `refreshSkipped`。
+     */
+    @Test
+    fun advancedAndUnknownVersionedFillsDoNotCountRefreshSkipped() {
+        val hooked = HookedBackend(InMemoryBackend(clock))
+        CacheRuntime.builder().backend(hooked).clock(clock).refreshExecutor { it.run() }.build().use { rt ->
+            var version = 1L
+            val cache = rt.create(
+                versionedCacheSpec<String, String>("versioned-skip") {
+                    codec = StringCodec
+                    versionedLoader = CacheLoader { Versioned("v$version", version) }
+                    ttlOf = TtlFunction { _, _ -> Duration.ofSeconds(2) }
+                    policy {
+                        ttl = Duration.ofSeconds(10)
+                        ttlJitter = Duration.ZERO
+                        localMaxAge = Duration.ofSeconds(8)
+                        refreshWindow = Duration.ofSeconds(5)
+                    }
+                }
+            )
+            val m = requireNotNull(rt.metrics("versioned-skip"))
+
+            // 先写入版本 1 再保留版本淘汰为 E(1)，下一次回源版本 2 触发 FillOutcome.ADVANCED（不写 L2）
+            cache.putIfNewer("k1", "v1", 1L)
+            cache.evict("k1")
+            version = 2L
+            cache["k1"].assert().isEqualTo("v2")
+            m.refreshSkipped.assert().isZero()
+
+            // fill 失败时带版本填充得到 FillOutcome.UNKNOWN（同样不写 L2），也不计入 refreshSkipped
+            hooked.failFill = true
+            version = 3L
+            cache["k2"].assert().isEqualTo("v3")
+            m.fillRejected.assert().isEqualTo(1)
+            m.refreshSkipped.assert().isZero()
+        }
+    }
+
+    /**
+     * 没有数据源的缓存（如外部来源的 `Cache`）从不运行提前刷新：即使策略设了 `refreshWindow` 且写入短 TTL，
+     * 也不设刷新点、不计入 `refreshSkipped`。
+     */
+    @Test
+    fun sourcelessCacheDoesNotCountRefreshSkipped() {
+        val cache = runtime.create(
+            cacheSpec<String, String>("sourceless-skip") {
+                codec = StringCodec
+                externallySourced()
+                policy {
+                    ttl = Duration.ofSeconds(10)
+                    ttlJitter = Duration.ZERO
+                    localMaxAge = Duration.ofSeconds(8)
+                    refreshWindow = Duration.ofSeconds(5)
+                }
+            }
+        )
+        val admin = requireNotNull(runtime.admin("sourceless-skip"))
+        cache.put("short", "s", Duration.ofSeconds(2))
+        cache["short"].assert().isEqualTo("s")
+        admin.inspect("short").local?.refreshAt.assert().isNull()
+        admin.metrics.refreshSkipped.assert().isZero()
+
+        cache.put("long", "l", Duration.ofSeconds(10))
+        cache["long"].assert().isEqualTo("l")
+        admin.inspect("long").local?.refreshAt.assert().isNull()
+        admin.metrics.refreshSkipped.assert().isZero()
     }
 
     private companion object {
