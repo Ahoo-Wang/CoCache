@@ -58,7 +58,7 @@ while (true) {
 }
 ```
 
-- `getRemoteWithDigest(key)`: reads Redis once and returns `ConditionalGet.Current` (`Present(value, digest)` or `Absent`, never `Unchanged`). Use it for the read of a read-modify-write where `putIfMatch` or `deleteIfMatch` needs the digest.
+- `getRemoteWithDigest(key)` (since 8.3.0): reads Redis once and returns `ConditionalGet.Current` (`Present(value, digest)` or `Absent`, never `Unchanged`). Use it for the read of a read-modify-write where `putIfMatch` or `deleteIfMatch` needs the digest.
 - `putIfMatch(key, expected, value)`: one atomic compare-and-write; `expected = null` means "only if Redis holds no value" (absent, lease or negative entry). A conflict changes nothing and broadcasts nothing. A write behaves like `put` (TTL, fencing, no L2 fill).
 - `deleteIfMatch(key, expected)`: one atomic compare-and-delete; returns `ConditionalDelete.Deleted` or `Conflict(current)`. Synchronous and never retried, like `delete`.
 - `getIfChanged(key, known)`: `Unchanged` without transferring the value when its digest still equals `known`, otherwise `Present(value, digest)` or `Absent`. Use it to revalidate a value held in memory.
