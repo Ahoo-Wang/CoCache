@@ -345,30 +345,36 @@ Every type reads through L2 and Redis. `lookup(key)` tells three answers apart:
 - Load timeouts (`load-timeout`) and rejected loads (`load-max-concurrent`) are not Redis failures: they throw their own exceptions, from `lookup` too.
 - Each `Unknown` counts in `cocache.reads.unknown`, including those mapped to absent, and the Redis failure itself in `cocache.remote.failures`.
 
-**Retry or degrade.** `CacheFailures.isTransient(error)` (`cocache-core`) tells whether a failure is temporary, so a caller can serve a fallback or retry later without catching each exception type:
+**Retry or degrade.** `CacheFailures` (`cocache-core`) classifies temporary failures and provides recovery helpers so callers can serve a fallback or retry later without catching each exception type or writing a broad `catch`:
 
 ::: code-group
 
 ```kotlin [Kotlin]
-val user = try {
-    users[id]
-} catch (e: RuntimeException) {
-    if (CacheFailures.isTransient(e)) fallback(id) else throw e
-}
+// Sync or suspending (inline: supports suspend calls and non-local return)
+val user = CacheFailures.recoverTransient({ users[id] }) { fallback(id) }
+
+// Async
+val future = CacheFailures.recoverTransient(users.async().get(id)) { fallback(id) }
 ```
 
 ```java [Java]
-users.async().get(id).exceptionally(e -> {
-    if (CacheFailures.isTransient(e)) return fallback(id);
-    throw new CompletionException(e);
-});
+// Sync
+User user = CacheFailures.recoverTransient(() -> users.get(id), e -> fallback(id));
+
+// Async (use recoverTransientCompose when the fallback returns a CompletionStage)
+CompletableFuture<User> future = CacheFailures.recoverTransient(
+    users.async().get(id),
+    e -> fallback(id)
+);
 ```
 
 :::
 
+Use `CacheFailures.isTransient(error)` directly when you only need the classification:
+
 - `true`: a load that timed out, was rejected or was cancelled (`SourceLoadTimeoutException`, `SourceLoadRejectedException`, `SourceLoadCancelledException`), and a failed Redis read or write (`CacheReadException`, `CacheWriteException`), unless Redis holds content this version can't read (the cause is a `ForeignFormatException`): a retry would read the same content, so upgrade the instance or deal with that key.
-- `false`: everything else, including your loader's own exceptions and the `UnsupportedOperationException` of a backend that lacks a capability.
-- It unwraps `CompletionException` and `ExecutionException` first, so it takes what `join()`, `get()` or `exceptionally` hands you.
+- `false`: everything else, including your loader's own exceptions, `CancellationException`, `InterruptedException`, and the `UnsupportedOperationException` of a backend that lacks a capability.
+- Both `isTransient` and `recoverTransient` unwrap `CompletionException` and `ExecutionException` first, so the fallback receives the underlying exception and non-transient failures propagate untouched (in async helpers, without double-wrapping `CompletionException`); `Error` is never caught.
 - A write whose [outcome is unknown](./freshness.md#redis-down) is transient too, but check whether it took effect before you retry it.
 
 ## Codecs {#codecs}

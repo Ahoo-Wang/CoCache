@@ -624,7 +624,7 @@ loadBypassingRemote:                              // 回源，不写 L1；L2 限
   - 异步变体中只有运行时关闭会取消写入的协程（调用方取消 future 只结束它自己的等待），关闭之后结果也无从使用。
   - 同调度器的写入在每次 L1 命令完成之后都要经执行器派发，执行器拒绝派发时还要另行保证收尾步骤照常执行；`Unconfined` 让这些步骤在命令的完成线程上就地继续，没有这层风险。
 - **异步视图**：上表的语义不变，异常改为完成返回的 future（原始异常，不同步抛出）。此外：异步数据源超过 `load.timeout` 时以 `SourceLoadTimeoutException` 失败（释放 lease）；运行时的执行器拒绝任务时以 `RejectedExecutionException` 失败；运行时关闭时进行中的异步读取（含等待 lease、等待回源许可）以 `IllegalStateException` 失败，不降级回源。
-- **失败的分类**（`CacheFailures.isTransient`，core）：调用方据此决定稍后重试或降级，不必逐个捕获上面的异常类型。先拆开 `CompletionException` 与 `ExecutionException`；回源超时、被拒绝、被取消（`SourceLoadTimeoutException`、`SourceLoadRejectedException`、`SourceLoadCancelledException`）与 L1 读写失败（`CacheReadException`、`CacheWriteException`）是暂时的，`cause` 为 `ForeignFormatException` 的除外（L1 中是读不懂的内容，重试读到的仍是同一份）；其余（数据源自己的异常、缺少能力的 `UnsupportedOperationException`）不是。结果未知的写入也是暂时的，但重试之前要先确认它是否已经生效（§6.5）。
+- **失败的分类与降级辅助**（`CacheFailures`，core）：`isTransient(error)` 供调用方决定稍后重试或降级，不必逐个捕获上面的异常类型；`recoverTransient`（Kotlin 内联重载同时覆盖同步与 `suspend`、Java 同步 `Supplier`/`Function` 重载、以及 `CompletionStage` 异步重载）与 `recoverTransientCompose` 把暂时失败拆包后交给后备逻辑，非暂时失败与 `Error` 原样传播（异步重载以拆包后的异常失败，避免二次包装 `CompletionException`）。先拆开 `CompletionException` 与 `ExecutionException`；回源超时、被拒绝、被取消（`SourceLoadTimeoutException`、`SourceLoadRejectedException`、`SourceLoadCancelledException`）与 L1 读写失败（`CacheReadException`、`CacheWriteException`）是暂时的，`cause` 为 `ForeignFormatException` 的除外（L1 中是读不懂的内容，重试读到的仍是同一份）；其余（数据源自己的异常、`CancellationException`、`InterruptedException`、缺少能力的 `UnsupportedOperationException`）不是。结果未知的写入也是暂时的，但重试之前要先确认它是否已经生效（§6.5）。
 
 ## 8. 栅栏：L1 令牌与 L2 失效戳
 

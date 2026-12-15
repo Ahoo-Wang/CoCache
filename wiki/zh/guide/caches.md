@@ -345,30 +345,36 @@ keyFilter = KeyFilter { encodedKey -> !bloom.mightContain(encodedKey) }
 - 加载超时（`load-timeout`）与被拒绝的加载（`load-max-concurrent`）不是 Redis 故障：它们抛出各自的异常，`lookup` 也一样。
 - 每个 `Unknown` 计入 `cocache.reads.unknown`（含按 `ABSENT` 换算的），那次 Redis 故障本身计入 `cocache.remote.failures`。
 
-**重试还是降级。** `CacheFailures.isTransient(error)`（`cocache-core`）判定一次失败是否是暂时的，调用方据此提供后备结果或稍后重试，不必逐个捕获异常类型：
+**重试还是降级。** `CacheFailures`（`cocache-core`）判定暂时失败并提供降级辅助，调用方据此提供后备结果或稍后重试，不必逐个捕获异常类型，也不必在调用处写宽泛的 `catch`：
 
 ::: code-group
 
 ```kotlin [Kotlin]
-val user = try {
-    users[id]
-} catch (e: RuntimeException) {
-    if (CacheFailures.isTransient(e)) fallback(id) else throw e
-}
+// 同步或挂起调用（内联函数：支持 suspend 与非局部 return）
+val user = CacheFailures.recoverTransient({ users[id] }) { fallback(id) }
+
+// 异步调用
+val future = CacheFailures.recoverTransient(users.async().get(id)) { fallback(id) }
 ```
 
 ```java [Java]
-users.async().get(id).exceptionally(e -> {
-    if (CacheFailures.isTransient(e)) return fallback(id);
-    throw new CompletionException(e);
-});
+// 同步调用
+User user = CacheFailures.recoverTransient(() -> users.get(id), e -> fallback(id));
+
+// 异步调用（后备逻辑本身返回 CompletionStage 时改用 recoverTransientCompose）
+CompletableFuture<User> future = CacheFailures.recoverTransient(
+    users.async().get(id),
+    e -> fallback(id)
+);
 ```
 
 :::
 
+只需分类判断时直接调用 `CacheFailures.isTransient(error)`：
+
 - `true`：超时、被拒绝或被取消的加载（`SourceLoadTimeoutException`、`SourceLoadRejectedException`、`SourceLoadCancelledException`），以及失败的 Redis 读写（`CacheReadException`、`CacheWriteException`）；Redis 中是这个版本读不懂的内容（cause 为 `ForeignFormatException`）时除外：重试读到的仍是同一份内容，要升级实例或处理那个 key。
-- `false`：其余异常，包括你的 loader 自己抛出的异常，以及后端缺少能力时的 `UnsupportedOperationException`。
-- 它先拆开 `CompletionException` 与 `ExecutionException`，所以可以直接传入 `join()`、`get()` 或 `exceptionally` 交给你的异常。
+- `false`：其余异常，包括你的 loader 自己抛出的异常、`CancellationException`、`InterruptedException`，以及后端缺少能力时的 `UnsupportedOperationException`。
+- `isTransient` 与 `recoverTransient` 都会先拆开 `CompletionException` 与 `ExecutionException`，交给后备逻辑的是拆包后的底层异常，非暂时失败原样传播（异步辅助中不再二次包装 `CompletionException`）；`Error` 从不被捕获。
 - [结果未知](./freshness.md#redis-down)的写入也是暂时的失败，但重试之前先确认它是否已经生效。
 
 ## 编解码 {#codecs}
