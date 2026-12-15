@@ -43,4 +43,58 @@ class CoroutineHttpTest {
         val nickname = client.get().uri("/profile/{id}", id).retrieve().bodyToMono<String>().block(timeout)
         assertThat(nickname).isEqualTo("http")
     }
+
+    @Test
+    fun testAndFlagControllersOverHttp() {
+        val client = WebClient.create("http://localhost:$port")
+        val id = UUID.randomUUID().toString()
+
+        val user = client.get().uri("/test/{id}", id).retrieve().bodyToMono<User>().block(timeout)
+        assertThat(user).isEqualTo(User(id, "user-$id"))
+
+        val product = client.get().uri("/test/product/{id}", id).retrieve().bodyToMono<String>().block(timeout)
+        assertThat(product).isEqualTo("product-$id")
+
+        val extendBody = client.get().uri("/test/extend?ids=e-{id}", id).retrieve().bodyToMono<String>().block(timeout)
+        assertThat(extendBody).contains("\"joinKey\":\"user-of-e-$id\"")
+
+        val putId = client.post().uri("/test/{id}", id).retrieve().bodyToMono<String>().block(timeout)
+        assertThat(putId).isEqualTo(id)
+        client.delete().uri("/test/{id}", id).retrieve().toBodilessEntity().block(timeout)
+
+        val springFirst = client.get().uri(
+            "/test/spring/{id}?name=first",
+            id
+        ).retrieve().bodyToMono<User>().block(timeout)
+        assertThat(springFirst).isEqualTo(User(id, "first"))
+        val springSecond = client.get().uri(
+            "/test/spring/{id}?name=second",
+            id
+        ).retrieve().bodyToMono<User>().block(timeout)
+        assertThat(springSecond).isEqualTo(User(id, "first"))
+
+        val digest = client.put().uri(
+            "/flag/{name}/if-match?value=init",
+            id
+        ).retrieve().bodyToMono<String>().block(timeout)
+        assertThat(digest).isNotBlank()
+        val conflict = client.put().uri(
+            "/flag/{name}/if-match?value=stale",
+            id
+        ).retrieve().bodyToMono<String>().block(timeout)
+        assertThat(conflict).isNull()
+        val updatedDigest = client.put().uri(
+            "/flag/{name}/if-match?value=on&expected={expected}",
+            id,
+            digest
+        ).retrieve().bodyToMono<String>().block(timeout)
+        assertThat(updatedDigest).isNotBlank()
+        val flagValue = client.get().uri("/flag/{name}", id).retrieve().bodyToMono<String>().block(timeout)
+        assertThat(flagValue).isEqualTo("on")
+        client.put().uri("/flag/{name}?value=off", id).retrieve().toBodilessEntity().block(timeout)
+        assertThat(client.get().uri("/flag/{name}", id).retrieve().bodyToMono<String>().block(timeout)).isEqualTo("off")
+        client.delete().uri("/flag/{name}", id).retrieve().toBodilessEntity().block(timeout)
+        val deletedFlag = client.get().uri("/flag/{name}", id).retrieve().bodyToMono<String>().block(timeout)
+        assertThat(deletedFlag).isNull()
+    }
 }

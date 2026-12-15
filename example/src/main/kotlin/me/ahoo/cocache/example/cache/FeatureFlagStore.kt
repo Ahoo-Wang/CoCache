@@ -21,5 +21,5 @@ import me.ahoo.cocache.api.annotation.CoCache
  * 没有数据源；读取不申请 lease，L1 中没有就是不存在；删除同步完成或抛出，从不重试；默认永不过期。
  * 需要不驱逐 key 的 Redis（`maxmemory-policy` 为 `noeviction`），starter 启动时检查（`cocache.redis.store-eviction-check`）。
  */
-@CoCache(keyPrefix = "flag:")
+@CoCache
 interface FeatureFlagStore : Store<String, String>
