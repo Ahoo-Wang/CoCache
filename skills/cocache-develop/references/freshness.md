@@ -50,21 +50,24 @@ When Redis is the only copy (`Store`) and several writers update one value by re
 
 ```kotlin
 while (true) {
-    val current = store.getIfChanged(key, null)                          // Redis only, never L2
-    val (doc, digest) = (current as? ConditionalGet.Present)?.let { it.value to it.digest } ?: (null to null)
+    val (doc, digest) = when (val current = store.getRemoteWithDigest(key)) { // Redis only, never L2
+        is ConditionalGet.Present -> current.value to current.digest
+        ConditionalGet.Absent -> null to null
+    }
     if (store.putIfMatch(key, digest, change(doc)) is ConditionalPut.Written) break   // Conflict: read again
 }
 ```
 
+- `getRemoteWithDigest(key)`: reads Redis once and returns `ConditionalGet.Current` (`Present(value, digest)` or `Absent`, never `Unchanged`). Use it for the read of a read-modify-write where `putIfMatch` or `deleteIfMatch` needs the digest.
 - `putIfMatch(key, expected, value)`: one atomic compare-and-write; `expected = null` means "only if Redis holds no value" (absent, lease or negative entry). A conflict changes nothing and broadcasts nothing. A write behaves like `put` (TTL, fencing, no L2 fill).
 - `deleteIfMatch(key, expected)`: one atomic compare-and-delete; returns `ConditionalDelete.Deleted` or `Conflict(current)`. Synchronous and never retried, like `delete`.
 - `getIfChanged(key, known)`: `Unchanged` without transferring the value when its digest still equals `known`, otherwise `Present(value, digest)` or `Absent`. Use it to revalidate a value held in memory.
-- The digest is the SHA-256 of the payload (`Digest.algorithm`, `toString()` = `SHA-256:<hex>`), written by every `Store` write into the value's header. A value without a digest (written by another type) or a versioned value makes these methods throw (`ForeignFormatException` cause). `Store` reads, and `getIfChanged` returning a value, recompute the digest and fail on a mismatch.
+- The digest is the SHA-256 of the payload (`Digest.algorithm`, `toString()` = `SHA-256:<hex>`), written by every `Store` write into the value's header. A value without a digest (written by another type) or a versioned value makes these methods throw (`ForeignFormatException` cause). `Store` reads, and `getRemoteWithDigest` / `getIfChanged` returning a value, recompute the digest and fail on a mismatch.
 - ABA: a digest compares content, not history. A value changed and changed back matches again; use a `VersionedStore` when writers must be ordered.
-- Neither touches L2. `getIfChanged` throws `CacheReadException` on a Redis failure regardless of `unknownRead`; `putIfMatch` and `deleteIfMatch` throw `CacheWriteException` and are not idempotent: when `outcomeUnknown` is `true`, re-read before retrying. Without atomic broadcast, a conflict whose digest is the caller's own value republishes the invalidation, so a replay repairs a lost publish.
+- None of them touches L2. `getRemoteWithDigest` and `getIfChanged` throw `CacheReadException` on a Redis failure regardless of `unknownRead`; `putIfMatch` and `deleteIfMatch` throw `CacheWriteException` and are not idempotent: when `outcomeUnknown` is `true`, re-read before retrying. Without atomic broadcast, a conflict whose digest is the caller's own value republishes the invalidation, so a replay repairs a lost publish.
 - Unreadable content: newer-format values and sets always throw, key untouched. A value the codec can't decode makes the read throw, and the write only conflicts on it. Content in another wire format (format 0 or 1, e.g. written by another program) throws too and is never treated as no value. Only `Store` has these methods; creating a `Store` fails on a backend without conditional writes.
 - Cost: an unchanged `getIfChanged` reads only the header in Redis (`GETRANGE` + `STRLEN`), so it costs the same whatever the value's size.
-- For a fresh answer without a write (what Redis holds now, such as a revocation check), call `lookupRemote(key)` on a `Store` or `VersionedStore` rather than `getIfChanged(key, null)`: one Redis read, no L2, no lease, no coalescing, returning `Lookup.Known` (`Present` or `Absent`; a tombstone is `Absent`) and throwing `CacheReadException` on a Redis failure regardless of `unknownRead`. Keep `getIfChanged(key, null)` for the read of a read-modify-write, where `putIfMatch` needs the digest. Plain `lookup` may answer from L2, an absent copy included, within `absent-ttl` / `local-max-age`.
+- For a fresh answer without a write (what Redis holds now, such as a revocation check), call `lookupRemote(key)` on a `Store` or `VersionedStore` rather than `getRemoteWithDigest(key)` / `getIfChanged(key, null)`: one Redis read, no L2, no lease, no coalescing, returning `Lookup.Known` (`Present` or `Absent`; a tombstone is `Absent`) and throwing `CacheReadException` on a Redis failure regardless of `unknownRead`. Use `getRemoteWithDigest(key)` for the read of a read-modify-write, where `putIfMatch` needs the digest. Plain `lookup` may answer from L2, an absent copy included, within `absent-ttl` / `local-max-age`.
 
 ## Versioned writers
 

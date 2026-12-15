@@ -88,6 +88,9 @@ internal class StoreEngine<K : Any, V : Any>(
 
     override fun lookupRemote(key: K): Lookup.Known<V> = runSync { remote.lookupRemote(key) }
 
+    override fun getRemoteWithDigest(key: K): ConditionalGet.Current<V> =
+        runSync { conditional.getRemoteWithDigest(key) }
+
     override fun getIfChanged(key: K, known: Digest?): ConditionalGet<V> =
         runSync { conditional.getIfChanged(key, known) }
 
@@ -155,6 +158,9 @@ internal class StoreEngine<K : Any, V : Any>(
 
         override fun lookupRemote(key: K): CompletableFuture<Lookup.Known<V>> = runAsync { remote.lookupRemote(key) }
 
+        override fun getRemoteWithDigest(key: K): CompletableFuture<ConditionalGet.Current<V>> =
+            runAsync { conditional.getRemoteWithDigest(key) }
+
         override fun getIfChanged(key: K, known: Digest?): CompletableFuture<ConditionalGet<V>> =
             runAsync { conditional.getIfChanged(key, known) }
 
@@ -198,6 +204,9 @@ internal class StoreEngine<K : Any, V : Any>(
             runSuspending { conditional.deleteIfMatch(key, expected) }
 
         override suspend fun lookupRemote(key: K): Lookup.Known<V> = runSuspending { remote.lookupRemote(key) }
+
+        override suspend fun getRemoteWithDigest(key: K): ConditionalGet.Current<V> =
+            runSuspending { conditional.getRemoteWithDigest(key) }
 
         override suspend fun getIfChanged(key: K, known: Digest?): ConditionalGet<V> =
             runSuspending { conditional.getIfChanged(key, known) }

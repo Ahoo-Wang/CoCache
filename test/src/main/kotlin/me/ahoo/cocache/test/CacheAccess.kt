@@ -316,6 +316,9 @@ internal class AsyncBackedStore<K : Any, V : Any>(
 
     override fun lookupRemote(key: K): Lookup.Known<V> = CacheAccess.await { async.lookupRemote(key) }
 
+    override fun getRemoteWithDigest(key: K): ConditionalGet.Current<V> =
+        CacheAccess.await { async.getRemoteWithDigest(key) }
+
     override fun getIfChanged(key: K, known: Digest?): ConditionalGet<V> =
         CacheAccess.await { async.getIfChanged(key, known) }
 

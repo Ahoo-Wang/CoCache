@@ -82,24 +82,45 @@ interface Store<K : Any, V : Any> : ReadableCache<K, V> {
      * - 到期时间是 L1 中这份值的剩余寿命（`null` 为永不过期）；不存在时为读取的时刻。
      *
      * 与 [lookup] 的区别：`lookup` 先读 L2，L2 中的副本（含不存在的副本）在 `localMaxAge`、`absentTtl` 之内可能比 L1 旧；
-     * 需要唯一副本此刻答案的读取（撤销检查、读之后马上要按它决策）用本方法。与 `getIfChanged(key, null)` 的区别：不返回摘要，
-     * 只回答存在与否和值。值同样要带有效的摘要段：缺少摘要段或与载荷不一致按读不懂的内容抛出（同 [get]）。
+     * 需要唯一副本此刻答案的读取（撤销检查、读之后马上要按它决策）用本方法。与 [getRemoteWithDigest] 的区别：不返回摘要，
+     * 只回答存在与否、值与到期时间。值同样要带有效的摘要段：缺少摘要段或与载荷不一致按读不懂的内容抛出（同 [get]）。
      *
      * @throws CacheReadException L1 读取失败，或读到读不懂的内容
      */
     fun lookupRemote(key: K): Lookup.Known<V>
 
     /**
+     * 带摘要的远端读取：直接读 L1（唯一副本）一次，返回它此刻的状态与摘要，[ConditionalGet.Present] 或
+     * [ConditionalGet.Absent]（不存在、lease 占位、负缓存），不含 [ConditionalGet.Unchanged]。
+     *
+     * - 不读也不写本地 L2，不申请 lease，不与并发的读取合并，不修改 L1，时限同其它读取（`readTimeout`）。
+     * - 不受 `unknownRead` 影响：L1 读取失败时总是抛出。读不懂的内容（与 [getIfChanged] 同样分类，含摘要校验失败与解码失败）总是抛出。
+     * - 走条件读取脚本（不查询 `PTTL`），因此与 [getIfChanged] 一样不记录按条目寿命（`observedEntryTtl`）。
+     *
+     * 供 [putIfMatch] / [deleteIfMatch] 的“读—改—写”使用，等价于 `getIfChanged(key, null)` 但返回类型排除了不可能出现的
+     * [ConditionalGet.Unchanged]；不需要摘要、只看存在与否和值（含到期时间）时用 [lookupRemote]。
+     *
+     * @throws CacheReadException L1 读取失败，或读到读不懂的内容
+     */
+    fun getRemoteWithDigest(key: K): ConditionalGet.Current<V> =
+        when (val result = getIfChanged(key, null)) {
+            is ConditionalGet.Current -> result
+            ConditionalGet.Unchanged -> throw IllegalStateException(
+                "Store.getIfChanged(key, null) must not return Unchanged."
+            )
+        }
+
+    /**
      * 条件读取：直接读 L1（唯一副本），确认调用方已有的值是否仍是 L1 中的那一份。
      *
      * - L1 中的值的摘要段等于 [known] 时返回 [ConditionalGet.Unchanged]：后端只读头部比较，不传输正文，成本与值的大小无关。
      * - 否则返回 [ConditionalGet.Present]（值与新摘要，摘要由读取方重算校验）或 [ConditionalGet.Absent]（不存在、lease 占位、负缓存）。
-     *   [known] 为 `null` 时就是一次绕过 L2、带摘要的读取，供 [putIfMatch] 的“读—改—写”使用。
+     *   [known] 为 `null` 时等价于 [getRemoteWithDigest]（绕过 L2、带摘要的读取；不需要 `Unchanged` 分支时优先用 [getRemoteWithDigest]）。
      *
      * 不读也不写本地 L2，不申请 lease，不修改 L1。不受 `unknownRead` 影响：L1 读取失败时总是抛出。
      * 读不懂的内容（不是本格式写入的内容、更高格式写入的内容、集合、没有摘要段的值、带版本的内容、解码失败）总是抛出。
      *
-     * @param known 调用方已有的值的摘要（上一次 [getIfChanged] 或 [putIfMatch] 返回的）；`null` 表示没有
+     * @param known 调用方已有的值的摘要（上一次 [getRemoteWithDigest]、[getIfChanged] 或 [putIfMatch] 返回的）；`null` 表示没有
      * @throws CacheReadException L1 读取失败，或读到读不懂的内容
      */
     fun getIfChanged(key: K, known: Digest?): ConditionalGet<V>
@@ -109,11 +130,11 @@ interface Store<K : Any, V : Any> : ReadableCache<K, V> {
      *
      * - [expected] 为 `null`：仅当 L1 中没有值（不存在、lease 占位、负缓存）时写入。
      * - 否则：仅当 L1 中的值的摘要等于 [expected] 时写入。
-     * - 不符合时返回 [ConditionalPut.Conflict]（附当前摘要），不写入、不广播、不改变到期时间：调用方用 [getIfChanged] 重读后重试。
+     * - 不符合时返回 [ConditionalPut.Conflict]（附当前摘要），不写入、不广播、不改变到期时间：调用方用 [getRemoteWithDigest] 重读后重试。
      *
      * 摘要相等只能证明已写入，不能证明未写入：结果未知的写入迟到执行时可能匹配上之后重新写入的同一内容（ABA）。
      *
-     * @param expected L1 中应有的值的摘要（[getIfChanged] 返回的）；`null` 表示应当没有值
+     * @param expected L1 中应有的值的摘要（[getRemoteWithDigest] 或 [getIfChanged] 返回的）；`null` 表示应当没有值
      * @return 写入时为 [ConditionalPut.Written]（附写入的值的摘要），否则为 [ConditionalPut.Conflict]
      * @throws CacheWriteException L1 写入失败（结果可能未知：重读后再决定是否重试），或 L1 中是读不懂的内容
      */
@@ -167,6 +188,19 @@ interface AsyncStore<K : Any, V : Any> : AsyncReadableCache<K, V> {
      * 语义同 [Store.lookupRemote]：失败以 [CacheReadException] 完成。
      */
     fun lookupRemote(key: K): CompletableFuture<Lookup.Known<V>>
+
+    /**
+     * 语义同 [Store.getRemoteWithDigest]：失败以 [CacheReadException] 完成。
+     */
+    fun getRemoteWithDigest(key: K): CompletableFuture<ConditionalGet.Current<V>> =
+        getIfChanged(key, null).thenApply { result ->
+            when (result) {
+                is ConditionalGet.Current -> result
+                ConditionalGet.Unchanged -> throw IllegalStateException(
+                    "AsyncStore.getIfChanged(key, null) must not return Unchanged."
+                )
+            }
+        }
 
     /**
      * 语义同 [Store.getIfChanged]。
@@ -229,6 +263,17 @@ interface SuspendingStore<K : Any, V : Any> : SuspendingReadableCache<K, V> {
      * 语义同 [Store.lookupRemote]。
      */
     suspend fun lookupRemote(key: K): Lookup.Known<V>
+
+    /**
+     * 语义同 [Store.getRemoteWithDigest]。
+     */
+    suspend fun getRemoteWithDigest(key: K): ConditionalGet.Current<V> =
+        when (val result = getIfChanged(key, null)) {
+            is ConditionalGet.Current -> result
+            ConditionalGet.Unchanged -> throw IllegalStateException(
+                "SuspendingStore.getIfChanged(key, null) must not return Unchanged."
+            )
+        }
 
     /**
      * 语义同 [Store.getIfChanged]。

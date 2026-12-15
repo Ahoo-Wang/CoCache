@@ -240,6 +240,7 @@ class UnpairedSurrogateKeyTest {
                 "putAll" to { store.putAll(mapOf(BAD to "v")) },
                 "delete" to { store.delete(BAD) },
                 "getIfChanged" to { store.getIfChanged(BAD, null) },
+                "getRemoteWithDigest" to { store.getRemoteWithDigest(BAD) },
                 "putIfMatch" to { store.putIfMatch(BAD, null, "v") },
                 "deleteIfMatch" to { store.deleteIfMatch(BAD, digest) },
             ),
@@ -248,10 +249,12 @@ class UnpairedSurrogateKeyTest {
                 "put" to { store.async().put(BAD, "v") },
                 "delete" to { store.async().delete(BAD) },
                 "getIfChanged" to { store.async().getIfChanged(BAD, null) },
+                "getRemoteWithDigest" to { store.async().getRemoteWithDigest(BAD) },
             ),
             suspending = mapOf(
                 "put" to { store.suspending().put(BAD, "v") },
                 "delete" to { store.suspending().delete(BAD) },
+                "getRemoteWithDigest" to { store.suspending().getRemoteWithDigest(BAD) },
             ),
         )
     }

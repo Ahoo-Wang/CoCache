@@ -39,7 +39,7 @@
        - [x] 驱逐检查只看策略的 `ttl`：写入时给出 `ttl`（`put(key, value, ttl)`、`putIfMatch(…, ttl)` 等）或 spec 的 `ttlOf` 写出的 key 带过期时间，`volatile-*` 却被判为安全（CoSec 的吊销表；在真 Redis 上复现）。维护者决定（2026-11-07）按运行时记录：引擎记下本实例第一次观察到的按条目寿命：本实例的写入，或从 L1 读到带剩余寿命的值，只读的实例也由此得知（CoSec 补充指出：数据面实例只读吊销表；`CacheAdmin.observedEntryTtl`），`StoreEvictionRisk` 计入，starter 的健康检查不访问 Redis 就计入并告警。
        - [x] pin 的拒绝提示（#966：每缓存路径一律带方括号，固定值按配置的写法给出）：值写成枚举名（`THROW`）而不是配置值（`throw`）；路径 `cocache.caches.PolicySnapshotCache.unlock` 不带方括号，名称含点时不是有效的配置键。
        - [x] 对 pin 字段写 `unlock` 现在启动失败（以前能启动、值被约束改回）：有意的设计，固定字段没有破窗开关，不改。
-       - [ ] 带摘要的远端读（没有 `Unchanged` 分支的 `ConditionalGet`）：CoSec 有 4 处需要摘要的直读仍用 `getIfChanged(key, null)`。纯新增，GA 之后再定。
+       - [x] 带摘要的远端读（没有 `Unchanged` 分支的 `ConditionalGet`）：CoSec 有 4 处需要摘要的直读仍用 `getIfChanged(key, null)`。纯新增：`ConditionalGet.Current<V>` + `Store` / `AsyncStore` / `SuspendingStore.getRemoteWithDigest(key)`。
      - Wow 在 alpha.6 上试用发现的（2026-11-07）：
        - [x] 升级说明的 Wow 一节过时：Wow 删掉了 `StarterCaches` 与 `StateViewCaches.CacheFactory`，`StateViewCaches` 直接接收 `CoCacheFactory`；切换之前先删 `cocache:wow.*`。
        - [x] `InMemoryBackend.writeForeign` 的 `key` 必须是完整的存储 key：不以存储前缀开头时拒绝（#905）。

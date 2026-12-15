@@ -202,7 +202,7 @@ Without Spring, `CacheRuntime.create(spec)` returns the matching type: `create(s
 | Type | Needs |
 |------|-------|
 | `Cache` | nothing beyond the basic store |
-| `Store` | conditional reads and writes (`getIfChanged`, `putIfMatch`, `deleteIfMatch`) |
+| `Store` | conditional reads and writes (`getRemoteWithDigest`, `getIfChanged`, `putIfMatch`, `deleteIfMatch`) |
 | `VersionedCache`, `VersionedStore` | versioned writes |
 | `SetStore` | set members |
 
@@ -340,7 +340,7 @@ Every type reads through L2 and Redis. `lookup(key)` tells three answers apart:
 `Lookup.Known` is the sealed supertype of `Present` and `Absent`. A read that only answers returns it and throws where `lookup` would return `Unknown`, so matching its result takes two cases. [`lookupRemote`](./store.md#reading), which reads Redis now on a `Store` or `VersionedStore`, is one. A match over `Lookup` itself still has the three cases above.
 
 - **Who gets `Unknown`:** reads without a source (a `Store`, a `VersionedStore`, a `SetStore`, an externally sourced `Cache` read without a loader), and reads with a source when you set `readFailure = THROW`. By default a read with a source loads from it instead.
-- **`unknownRead`** on a `CacheSpec` (externally sourced only), `StoreSpec` or `VersionedStoreSpec` maps `Unknown` for reads without a loader: `THROW` (default) or `ABSENT`, which returns `null` (`Lookup.Absent`) and caches nothing, so the next read asks Redis again. It applies to `getVersioned` as to `get`, not to `getIfChanged`, `lookupRemote` or reads with a loader, and a `SetStore` doesn't have it. Set it in the spec, with `@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)` on an interface, in a [customizer](#customizer), or with `cocache.caches.[name].unknown-read` ([configuration](./configuration.md#policy-properties)); no global layer sets it.
+- **`unknownRead`** on a `CacheSpec` (externally sourced only), `StoreSpec` or `VersionedStoreSpec` maps `Unknown` for reads without a loader: `THROW` (default) or `ABSENT`, which returns `null` (`Lookup.Absent`) and caches nothing, so the next read asks Redis again. It applies to `getVersioned` as to `get`, not to `getRemoteWithDigest`, `getIfChanged`, `lookupRemote` or reads with a loader, and a `SetStore` doesn't have it. Set it in the spec, with `@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)` on an interface, in a [customizer](#customizer), or with `cocache.caches.[name].unknown-read` ([configuration](./configuration.md#policy-properties)); no global layer sets it.
 - **`getAll`** finishes every other key first (releasing leases, writing back loads), then throws a `CacheReadException` whose `unknownKeys` are the keys without an answer and whose `partialResult` holds the values it did get. `lookupAll(keys)` returns a `Lookup` for every key instead of throwing.
 - Load timeouts (`load-timeout`) and rejected loads (`load-max-concurrent`) are not Redis failures: they throw their own exceptions, from `lookup` too.
 - Each `Unknown` counts in `cocache.reads.unknown`, including those mapped to absent, and the Redis failure itself in `cocache.remote.failures`.

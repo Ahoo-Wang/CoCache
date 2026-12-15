@@ -1,6 +1,6 @@
 ---
 title: Store
-description: The authoritative type for values whose only copy is Redis — when to use Store, declaring it, reads without a lease, put and synchronous delete, conditional writes with getIfChanged, putIfMatch and deleteIfMatch, digests, defaults, durability, and Redis failures.
+description: The authoritative type for values whose only copy is Redis — when to use Store, declaring it, reads without a lease, put and synchronous delete, conditional writes with getRemoteWithDigest, getIfChanged, putIfMatch and deleteIfMatch, digests, defaults, durability, and Redis failures.
 ---
 
 # Store
@@ -10,7 +10,7 @@ A `Store<K, V>` holds the **only copy** of its values, in Redis: a policy snapsh
 | | `Store<K, V>` |
 |-|---------------|
 | Data comes from | Your writes |
-| Reads | `get`, `getAll`, `lookup`, `lookupAll`; `lookupRemote` reads Redis now; `getIfChanged` reads Redis with a digest |
+| Reads | `get`, `getAll`, `lookup`, `lookupAll`; `lookupRemote` reads Redis now; `getRemoteWithDigest` and `getIfChanged` read Redis with a digest |
 | Writes | `put`, `putAll` (last writer wins); `putIfMatch` (compare and write) |
 | Deletes | `delete`, `deleteIfMatch`: synchronous, never retried |
 | On a Redis read failure | `Lookup.Unknown`: `get` throws `CacheReadException`, unless `unknownRead = ABSENT` |
@@ -105,15 +105,14 @@ flags.delete("dark-mode")                          // synchronous; throws if Red
 
 ## Conditional writes {#conditional-writes}
 
-When several writers update one value by reading it, changing it and writing it back (for example a document that holds many records), a plain `put` loses updates: two writers read the same value and the second `put` overwrites the first. `putIfMatch` writes only if Redis still holds the value the writer read, and `getIfChanged` reads that value from Redis together with its digest:
+When several writers update one value by reading it, changing it and writing it back (for example a document that holds many records), a plain `put` loses updates: two writers read the same value and the second `put` overwrites the first. `putIfMatch` writes only if Redis still holds the value the writer read, and `getRemoteWithDigest` reads that value from Redis together with its digest:
 
 ```kotlin
 fun update(key: String, change: (Document?) -> Document) {
     while (true) {
-        val current = store.getIfChanged(key, null)              // reads Redis, never L2
-        val (document, digest) = when (current) {
+        val (document, digest) = when (val current = store.getRemoteWithDigest(key)) { // reads Redis, never L2
             is ConditionalGet.Present -> current.value to current.digest
-            else -> null to null                                  // Absent: no value yet
+            ConditionalGet.Absent -> null to null                                       // no value yet
         }
         when (store.putIfMatch(key, digest, change(document))) {
             is ConditionalPut.Written -> return
@@ -124,14 +123,15 @@ fun update(key: String, change: (Document?) -> Document) {
 ```
 
 - **The digest** is the SHA-256 of the value's bytes as the codec encoded them (`Digest.algorithm` is `SHA-256`, `toString()` prints `SHA-256:<hex>`). A `Store` computes it on every write and stores it in the value's header. `ConditionalGet.Present` and `ConditionalPut.Written` both return it. A codec that encodes equal values to different bytes (an unordered map, say) produces different digests.
+- **`getRemoteWithDigest(key)`** reads Redis once and returns `ConditionalGet.Current`: `Present(value, digest)` or `Absent`, never `Unchanged`, so a `when` or Java 21 `switch` needs only those two cases. Use it for the read of a read-modify-write, where `putIfMatch` or `deleteIfMatch` needs the digest; when you don't need the digest (only what Redis holds right now and its expiry), use [`lookupRemote`](#reading). Like `getIfChanged`, it recomputes the SHA-256 and throws on a mismatch.
 - **`putIfMatch(key, expected, value)`** compares and writes in one Redis script. With `expected = null` it writes only if Redis holds no value: the key is absent, a load lease is in place, or the key holds a negative entry. Otherwise it writes only if the value's digest equals `expected`. A conflict returns `Conflict(current)` (`null` when Redis holds no value) and changes nothing: no write, no TTL change, no invalidation message. A successful write is a `put`: same TTL rules (`ttlOf` or policy, or the `ttl` argument), same invalidation of every instance's L2, and this instance's next read sees it.
 - **`deleteIfMatch(key, expected)`** deletes only if the value's digest equals `expected`, and returns `Deleted` or `Conflict(current)` (`null` when Redis holds no value). Like `delete`, it completes before it returns and is never retried.
-- **`getIfChanged(key, known)`** asks Redis whether the value still has digest `known`. If it does, the answer is `Unchanged` and the value isn't transferred. The script reads only the value's header and compares the stored digest, so confirming a value costs the same in Redis whatever its size, and Redis sends back two integers. Otherwise it returns `Present(value, digest)` or `Absent`. When it returns the value, CoCache recomputes the SHA-256 and throws if it doesn't match the stored digest. Use it to revalidate a value you hold in memory: keep the digest, and call `getIfChanged` on a schedule or when an invalidation arrives. Keep `getIfChanged(key, null)` for the read of a read-modify-write, where `putIfMatch` needs the digest. To ask only what Redis holds right now, use [`lookupRemote`](#reading).
-- **All three bypass L2.** They read and write Redis only and never fill L2. The store's L2 may be older than what `getIfChanged` returns, within `local-max-age`.
-- **Failures:** `getIfChanged` throws `CacheReadException` when Redis fails, whatever `unknownRead` says, because there is nothing to degrade to. `putIfMatch` and `deleteIfMatch` throw `CacheWriteException`. They aren't idempotent: when the exception's `outcomeUnknown` is `true` (a timeout, say), call `getIfChanged` first. If the current digest is the one `Written` would have returned, the write went through. `outcomeUnknown = false` means the write didn't happen.
+- **`getIfChanged(key, known)`** asks Redis whether the value still has digest `known`. If it does, the answer is `Unchanged` and the value isn't transferred. The script reads only the value's header and compares the stored digest, so confirming a value costs the same in Redis whatever its size, and Redis sends back two integers. Otherwise it returns `Present(value, digest)` or `Absent`. When it returns the value, CoCache recomputes the SHA-256 and throws if it doesn't match the stored digest. Use it to revalidate a value you hold in memory: keep the digest, and call `getIfChanged` on a schedule or when an invalidation arrives. Calling `getIfChanged(key, null)` behaves the same as `getRemoteWithDigest(key)`, except its return type still includes `Unchanged`.
+- **All four bypass L2.** They read and write Redis only and never fill L2. The store's L2 may be older than what `getRemoteWithDigest` or `getIfChanged` returns, within `local-max-age`.
+- **Failures:** `getRemoteWithDigest` and `getIfChanged` throw `CacheReadException` when Redis fails, whatever `unknownRead` says, because there is nothing to degrade to. `putIfMatch` and `deleteIfMatch` throw `CacheWriteException`. They aren't idempotent: when the exception's `outcomeUnknown` is `true` (a timeout, say), call `getRemoteWithDigest` (or `getIfChanged`) first. If the current digest is the one `Written` would have returned, the write went through. `outcomeUnknown = false` means the write didn't happen.
 - **ABA:** a digest match proves the value is the one you read, not that nothing happened in between. A write whose outcome is unknown may run late and match a value that was written again with the same content, and a late `deleteIfMatch` can delete it. Writers that need strict ordering use a [`VersionedStore`](./versioned-store.md).
 - **Without atomic broadcast** (the `sharded` [channel mode](../operations/index.md#channel-mode), or when the startup probe falls back), the invalidation is published after the script. If the write lands in Redis but that publish fails, the call throws `CacheWriteException`. Replaying the same write then returns `Conflict(current)` whose digest is that of your own value (for `deleteIfMatch`: a conflict with no current value), and CoCache publishes the invalidation again so other instances drop their stale copies. Other conflicts publish nothing.
-- **Unreadable content** is never treated as an empty value by one method and as a value by another. A value written by a newer CoCache, a set, a value without a digest (written by a derived cache), a versioned value, a tombstone or an evicted versioned key makes all three throw with a `ForeignFormatException` cause and leaves the key alone. A value the codec can't decode, or whose payload doesn't match its digest, makes `getIfChanged` throw. `putIfMatch` and `deleteIfMatch` can't see the codec, so on a value it can't decode they only ever return `Conflict` and never change it. Content in a format this version can't read (such as a value another program wrote) makes them throw too: it never counts as no value, so `putIfMatch(key, null, value)` never replaces it.
+- **Unreadable content** is never treated as an empty value by one method and as a value by another. A value written by a newer CoCache, a set, a value without a digest (written by a derived cache), a versioned value, a tombstone or an evicted versioned key makes all four throw with a `ForeignFormatException` cause and leaves the key alone. A value the codec can't decode, or whose payload doesn't match its digest, makes `getRemoteWithDigest` and `getIfChanged` throw. `putIfMatch` and `deleteIfMatch` can't see the codec, so on a value it can't decode they only ever return `Conflict` and never change it. Content in a format this version can't read (such as a value another program wrote) makes them throw too: it never counts as no value, so `putIfMatch(key, null, value)` never replaces it.
 - **Every writer must use `putIfMatch`.** A plain `put` doesn't check and still wins over a concurrent read-modify-write.
 
 The [async](./async.md) and [suspending](./coroutines.md) views have the same methods.
@@ -178,7 +178,7 @@ cocache:
       read-only: true      # false makes a declared read-only store read-write on this instance
 ```
 
-- **Reads work as before**: `get`, `getAll`, `lookup`, `lookupAll`, `lookupRemote` and `getIfChanged`, with L2, the same failures and the same round trips. On Redis they go out as read-only scripts (`EVALSHA_RO`), one round trip each.
+- **Reads work as before**: `get`, `getAll`, `lookup`, `lookupAll`, `lookupRemote`, `getRemoteWithDigest` and `getIfChanged`, with L2, the same failures and the same round trips. On Redis they go out as read-only scripts (`EVALSHA_RO`), one round trip each.
 - **Invalidations are heard as before.** Another instance's `put` or `delete` reaches this one through the channel, and this instance drops its L2 copy.
 - **Every write is refused in the application** with `UnsupportedOperationException`, before it touches L2, Redis or the channel: `put`, `putAll`, `delete`, `putIfMatch`, `deleteIfMatch`, in the sync, async and suspending views, and the endpoint's per-key `DELETE` and `POST` (`400`). Clearing this instance's L2 (`clearLocal`) still works. Write through an instance that declares the store read-write.
 - **Creating it checks the permissions it will use**: one read on the key prefix, then the subscription. A missing permission fails creation and names what to allow. It doesn't need the permissions a read-write store's creation checks (publishing, the atomic-broadcast probe).

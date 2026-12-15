@@ -103,7 +103,8 @@ class SuspendingViewsTest {
         view.put("a", "1", Duration.ofMinutes(1))
         view.putAll(mapOf("b" to "2"), Duration.ofMinutes(1))
         view.getAll(listOf("a", "b")).assert().isEqualTo(mapOf("a" to "1", "b" to "2"))
-        val current = view.getIfChanged("a", null) as ConditionalGet.Present
+        val current = view.getRemoteWithDigest("a") as ConditionalGet.Present
+        view.getRemoteWithDigest("missing").assert().isEqualTo(ConditionalGet.Absent)
         val written = view.putIfMatch("a", current.digest, "3", Duration.ofMinutes(1)) as ConditionalPut.Written
         view.getIfChanged("a", written.digest).assert().isEqualTo(ConditionalGet.Unchanged)
         view.delete("b")

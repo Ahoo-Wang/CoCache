@@ -199,7 +199,7 @@ ACL SETUSER cocache on >change-me ~cocache:* &cocache:inv:* &cocache:!probe:* +@
 | 时机 | 命令 | 发出方式 | 脚本内 |
 |------|------|----------|--------|
 | `get`、`getAll`、`lookup`、`lookupAll`、`lookupRemote`、`getVersioned`、集合的读取、端点的查看 | 读取脚本，不带 lease 与刷新令牌 | `EVALSHA_RO`，`NOSCRIPT` 后 `EVAL_RO` | `PTTL`、`GET`；集合另有 `HKEYS`、`HMGET` |
-| `getIfChanged` | 条件读取脚本 | `EVALSHA_RO`，`NOSCRIPT` 后 `EVAL_RO` | `TYPE`、`GETRANGE`、`STRLEN`、`GET`；集合为 `HMGET` |
+| `getIfChanged`、`getRemoteWithDigest` | 条件读取脚本 | `EVALSHA_RO`，`NOSCRIPT` 后 `EVAL_RO` | `TYPE`、`GETRANGE`、`STRLEN`、`GET`；集合为 `HMGET` |
 | 创建缓存 | 对 key 前缀的一次读取探测，代替发布探测 | `EVALSHA_RO`，然后 `EVAL_RO` | 上面的全部命令，逐条确认 |
 | 创建与关闭缓存 | 对 `{keyPrefix}inv:{namespace}` 的 `SUBSCRIBE` / `UNSUBSCRIBE`（`sharded` 模式下为 `SSUBSCRIBE` / `SUNSUBSCRIBE`，Redis Cluster 中 slot 的主节点变化时再次发出） | 普通命令 | — |
 | 每个 `heartbeat` | 订阅连接与命令连接上的 `PING` | 普通命令 | — |

@@ -111,7 +111,7 @@ cocache:
 | `load-max-concurrent` | 整数或 `unlimited` | `unlimited` | — | 每个实例上每个缓存同时进行的数据源加载数上限 |
 | `load-acquire-timeout` | 时长 | `1s` | — | 加载等待许可的最长时间，超时抛出 `SourceLoadRejectedException` |
 | `load-timeout` | 时长 | `30s` | — | 一次加载的上限。`AsyncCacheLoader` 的一次加载超过它时以 `SourceLoadTimeoutException` 失败并释放 lease；等待别的调用方加载的读取，在这次加载进行了这么久之后同样失败，之后的读取开始新的加载，不再排在它后面。同步 loader 无法被外部结束，请给它自己的超时。见[异步 API](./async.md#timeouts)。 |
-| `read-timeout` | 时长 | `cocache.redis.command-timeout` | — | 缓存每次 Redis 读取（`get`、`getAll`、`getIfChanged`）的时限，以 `command-timeout` 为上限。超时按 Redis 读取失败处理：有数据源的读取由 `read-failure` 决定，没有数据源的读取为 [`Lookup.Unknown`](./caches.md#unknown)。用于不能回退到数据源、又不能在 Redis 卡顿时等满 `command-timeout` 的缓存。 |
+| `read-timeout` | 时长 | `cocache.redis.command-timeout` | — | 缓存每次 Redis 读取（`get`、`getAll`、`lookupRemote`、`getRemoteWithDigest`、`getIfChanged`）的时限，以 `command-timeout` 为上限。超时按 Redis 读取失败处理：有数据源的读取由 `read-failure` 决定，没有数据源的读取为 [`Lookup.Unknown`](./caches.md#unknown)。用于不能回退到数据源、又不能在 Redis 卡顿时等满 `command-timeout` 的缓存。 |
 | `local-maximum-size` | 整数 | `10000` | `@CaffeineCache.maximumSize` | 每个实例 L2 的最大条目数 |
 | `invalidate-failure` | `retry` \| `throw` | `retry` | — | `Cache.invalidate` 失败时：进入后台重试队列，或抛出 `CacheWriteException`。删除派生副本总是安全的，所以默认重试，外部来源的缓存也一样。权威类型的删除总是抛出、从不重试。见[写入时 Redis 故障](./freshness.md#redis-down)。 |
 | `read-failure` | `degrade` \| `throw` | `degrade` | — | 有数据源（声明的 loader 或调用级 loader）的读取在 Redis 失败时：从数据源加载，或回答 [`Lookup.Unknown`](./caches.md#unknown)，于是 `get` 抛出 `CacheReadException` |
@@ -323,7 +323,7 @@ TLS 遵循 Spring Boot 的 SSL bundle（`spring.data.redis.ssl.bundle`）。`red
 
 `VersionedStore` 的墓碑总会过期，但驱逐它只会让迟到的旧版本提前可写，所以墓碑不计入。
 
-缓存的 `ttl` 是 `forever` 时，条目也可能过期：写入时给出 `ttl`（`put(key, value, ttl)`、`putAll(entries, ttl)`、`putIfMatch(…, ttl)`、`putIfNewer(…, ttl)`、`SetStore.put(key, set, ttl)`），或 spec 的 `ttlOf`，写出的 key 带到期时间，例如吊销表的条目。配置里看不出这些条目，每个实例在运行中得知：它第一次写入这样的条目，或从 Redis 读到带到期时间的条目（无论哪个实例写入的）之后，这个缓存在该实例上算作 `ttl` 有限。健康检查的详情立即计入它，不再读取 Redis；出现新的风险时记录告警。启动时看不到这些条目，所以 `fail` 无法因它们让启动失败；从未写入或读到这类条目的实例（或只经 `getIfChanged` 读取，它不返回到期时间）仍报告安全。写入自带寿命的条目的权威缓存应当用 `noeviction`。只检查建在 Redis 后端上的运行时，包括自己声明的，以及被包装的 Redis 后端（如 `HookedBackend`）。见 [maxmemory-policy](../operations/index.md#maxmemory-policy)。
+缓存的 `ttl` 是 `forever` 时，条目也可能过期：写入时给出 `ttl`（`put(key, value, ttl)`、`putAll(entries, ttl)`、`putIfMatch(…, ttl)`、`putIfNewer(…, ttl)`、`SetStore.put(key, set, ttl)`），或 spec 的 `ttlOf`，写出的 key 带到期时间，例如吊销表的条目。配置里看不出这些条目，每个实例在运行中得知：它第一次写入这样的条目，或从 Redis 读到带到期时间的条目（无论哪个实例写入的）之后，这个缓存在该实例上算作 `ttl` 有限。健康检查的详情立即计入它，不再读取 Redis；出现新的风险时记录告警。启动时看不到这些条目，所以 `fail` 无法因它们让启动失败；从未写入或读到这类条目的实例（或只经 `getIfChanged`、`getRemoteWithDigest` 读取，它们不返回到期时间）仍报告安全。写入自带寿命的条目的权威缓存应当用 `noeviction`。只检查建在 Redis 后端上的运行时，包括自己声明的，以及被包装的 Redis 后端（如 `HookedBackend`）。见 [maxmemory-policy](../operations/index.md#maxmemory-policy)。
 
 检查不止于启动：
 
