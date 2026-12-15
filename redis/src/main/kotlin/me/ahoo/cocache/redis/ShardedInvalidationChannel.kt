@@ -144,6 +144,17 @@ internal class ShardedInvalidationChannel(
     }
 
     /**
+     * 仍有未确认的 sharded 订阅时心跳不能报告正常，避免永久失败的重订阅在健康检查中被掩盖。
+     */
+    override fun heartbeatDegraded(): String? {
+        val pending = unconfirmed.filter { listeners.containsKey(it) }.sorted()
+        if (pending.isEmpty()) {
+            return null
+        }
+        return "Unconfirmed sharded subscriptions: ${pending.joinToString(", ")}"
+    }
+
+    /**
      * Cluster 中由 [ping] 逐节点处理重连。
      */
     override fun forceReconnect() {

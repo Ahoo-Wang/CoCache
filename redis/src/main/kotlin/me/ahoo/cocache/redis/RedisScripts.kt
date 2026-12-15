@@ -346,20 +346,22 @@ if state == 'L' then return {1, pttl} end
 if state == 'E' then
   if ARGV[1] == '' then return {0, 0} end
   local now = now_ms()
+  local ttl = tonumber(ARGV[2])
   local held = now - struct.unpack('>d', string.sub(v, 29, 36))
-  if string.sub(v, 5, 28) == ZERO_TOKEN or held > tonumber(ARGV[2]) then
+  -- 时钟回拨（now < issued）或签发时间损坏（NaN）时 held 不在 [0, ttl]，允许抢占（令牌保护写回，不影响一致性）
+  if string.sub(v, 5, 28) == ZERO_TOKEN or not (held >= 0 and held <= ttl) then
     -- 写入失败（内存不足等）时降级为不带 lease 的未命中
     local placed = redis.pcall('SETRANGE', key, 4, ARGV[1] .. struct.pack('>d', now))
     if type(placed) == 'table' then return {0, 0} end
     return {0, 1}
   end
-  return {1, tonumber(ARGV[2]) - held}
+  return {1, ttl - held}
 end
 if state == 'V' and bit.band(flags, $NO_REFRESH_FLAGS) == 0 and ARGV[3] ~= '' and pttl > 0 and pttl <= tonumber(ARGV[3]) then
   local token = string.sub(v, 5, 28)
   local now = now_ms()
-  local issued = struct.unpack('>d', string.sub(v, 29, 36))
-  if token == ZERO_TOKEN or now - issued > tonumber(ARGV[5]) then
+  local held = now - struct.unpack('>d', string.sub(v, 29, 36))
+  if token == ZERO_TOKEN or not (held >= 0 and held <= tonumber(ARGV[5])) then
     -- 写入失败（内存不足等）时降级为不授予刷新令牌的普通命中
     local granted = redis.pcall('SETRANGE', key, 4, ARGV[4] .. struct.pack('>d', now))
     if type(granted) == 'table' then return {2, pttl, v, 0} end
@@ -501,9 +503,7 @@ elseif kind == 'hash' then
   local f = set_format(key)
   if f > $FORMAT then return 0 end
   local parts = {prefix('S', f)}
-  local flat = redis.call('HGETALL', key)
-  for i = 1, #flat, 2 do
-    local field = flat[i]
+  for _, field in ipairs(redis.call('HKEYS', key)) do
     if string.sub(field, 1, 1) == '+' then
       local member = string.sub(field, 2)
       parts[#parts + 1] = struct.pack('>I4', string.len(member)) .. member
@@ -713,6 +713,7 @@ return {1}
 
     /**
      * 按版本写入的检查（只有 [PUT_IF_NEWER] 引入）：返回 key 的状态与附加值，不修改 key。
+     * 先判断 `TYPE`，再只读最长的头部（`GETRANGE key 0 77`）与 `STRLEN`，与 [CONDITIONAL_STATE] 一致，不为比较版本把大载荷读入 Lua。
      * - `'none'`：不存在、lease 占位、没有版本段的值或负缓存（含带摘要段的值，视为没有版本，总是写入）；
      * - `'versioned', 格式版本, 版本`：带版本段的值、负缓存或 `E`（版本为 8 字节，从字节 36 起）；
      * - `'unreadable', 格式版本`：读不懂的 String、其它 Redis 类型、`!f` 缺失或无效的 Hash（`0`），本格式的集合（`2`），
@@ -723,10 +724,10 @@ local function versioned_state(key)
   local kind = redis.call('TYPE', key)['ok']
   if kind == 'none' then return 'none' end
   if kind == 'string' then
-    local v = redis.call('GET', key)
-    local f, state, flags = scalar_format(v)
+    local h = redis.call('GETRANGE', key, 0, $LONGEST_HEADER - 1)
+    local f, state, flags = scalar_format(h, redis.call('STRLEN', key))
     if f ~= $FORMAT then return 'unreadable', f end
-    if state ~= 'L' and bit.band(flags, $FLAG_VERSION) ~= 0 then return 'versioned', f, string.sub(v, 37, 44) end
+    if state ~= 'L' and bit.band(flags, $FLAG_VERSION) ~= 0 then return 'versioned', f, string.sub(h, 37, 44) end
     return 'none'
   end
   if kind ~= 'hash' then return 'unreadable', 0 end
@@ -1125,7 +1126,7 @@ return 1
         }
         val offset = payloadOffset(raw, flags)
         if (offset < 0) {
-            return L1Read.Hit(Envelope.Scalar(raw), UNRECOGNIZED, ttl)
+            return L1Read.Hit(Envelope.Scalar(raw), UNRECOGNIZED, ttl, refreshGranted)
         }
         if (state == STATE_MISSING) {
             return L1Read.Hit(Envelope.Absent, format, ttl)

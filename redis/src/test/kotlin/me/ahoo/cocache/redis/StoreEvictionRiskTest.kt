@@ -74,11 +74,16 @@ class StoreEvictionRiskTest {
         risk.message.assert().contains("INFO memory").contains("+info")
         assess(forever, null, assumed = "noeviction")
             .assert().isEqualTo(StoreEvictionRisk.Safe(mapOf(StoreEvictionRisk.ASSUMED to "noeviction")))
-        // 空映射同样按读不到策略处理（fail closed），不能当作安全放行
+        // 空映射或空白策略值同样按读不到策略处理（fail closed），不能当作安全放行
         val emptyRisk = assess(forever, emptyMap()) as StoreEvictionRisk.Risk
         emptyRisk.kind.assert().isEqualTo(StoreEvictionRisk.Kind.UNREADABLE_POLICY)
         emptyRisk.fatal.assert().isTrue()
         assess(forever, emptyMap(), assumed = "noeviction")
+            .assert().isEqualTo(StoreEvictionRisk.Safe(mapOf(StoreEvictionRisk.ASSUMED to "noeviction")))
+        val blankRisk = assess(forever, mapOf("a:1" to "noeviction", "b:1" to "   ")) as StoreEvictionRisk.Risk
+        blankRisk.kind.assert().isEqualTo(StoreEvictionRisk.Kind.UNREADABLE_POLICY)
+        blankRisk.fatal.assert().isTrue()
+        assess(forever, mapOf("redis" to ""), assumed = "noeviction")
             .assert().isEqualTo(StoreEvictionRisk.Safe(mapOf(StoreEvictionRisk.ASSUMED to "noeviction")))
     }
 

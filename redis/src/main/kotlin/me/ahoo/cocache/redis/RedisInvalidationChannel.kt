@@ -36,6 +36,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Redis 失效通道的公共部分：每个后端一条订阅连接，按频道分发给订阅者。每个 [Keyspace] 一个频道 `{keyPrefix}inv:{namespace}`
@@ -136,7 +137,12 @@ internal abstract class RedisInvalidationChannel(
         if (joined) {
             resetQuietly(channel, listener)
         }
-        return Subscription { unsubscribe(channel, channelListeners, listener) }
+        val closed = AtomicBoolean()
+        return Subscription {
+            if (closed.compareAndSet(false, true)) {
+                unsubscribe(channel, channelListeners, listener)
+            }
+        }
     }
 
     /**
@@ -234,13 +240,18 @@ internal abstract class RedisInvalidationChannel(
     }
 
     /**
+     * [ping] 正常返回后仍存在的降级原因（如 Sharded 模式下仍有未确认的订阅）；正常时返回 `null`。
+     */
+    protected open fun heartbeatDegraded(): String? = null
+
+    /**
      * PING 失败（包括抛出 `Error`）时重置全部订阅者并强制重连：重置不能因为 PING 抛出的类型被跳过，否则这一拍本地副本没有清。
      */
     @Suppress("TooGenericExceptionCaught")
-    private fun probe() {
+    internal fun probe() {
         try {
             ping()
-            lastHeartbeatFailure = null
+            lastHeartbeatFailure = heartbeatDegraded()
         } catch (e: Throwable) {
             lastHeartbeatFailure = e.toString()
             log.warn(e) { "Invalidation channel heartbeat failed - reset all subscribers and force reconnect." }
