@@ -27,15 +27,18 @@ import java.util.HexFormat
 
 /**
  * `Store` 的用法：值只在 Redis 中，写入方直接写入；需要“读—改—写”时用摘要做条件写入（[FeatureFlagStore.putIfMatch]）。
+ * WebFlux 控制器经挂起视图（[FeatureFlagStore.suspending]）非阻塞访问 L1，避免阻塞 Netty 事件循环线程。
  */
 @RestController
 @RequestMapping("flag")
-class FlagController(private val flags: FeatureFlagStore) {
+class FlagController(featureFlagStore: FeatureFlagStore) {
+    private val flags = featureFlagStore.suspending()
+
     @GetMapping("{name}")
-    fun get(@PathVariable name: String): String? = flags[name]
+    suspend fun get(@PathVariable name: String): String? = flags.get(name)
 
     @PutMapping("{name}")
-    fun set(@PathVariable name: String, @RequestParam value: String) = flags.put(name, value)
+    suspend fun set(@PathVariable name: String, @RequestParam value: String) = flags.put(name, value)
 
     /**
      * 只在开关仍是调用方读到的那一份时修改：[expected] 为上一次写入返回的摘要（SHA-256 的十六进制），为空表示“还没有这个开关”。
@@ -43,7 +46,7 @@ class FlagController(private val flags: FeatureFlagStore) {
      * @return 写入时为新值的摘要（十六进制），冲突时为 `null`
      */
     @PutMapping("{name}/if-match")
-    fun setIfMatch(
+    suspend fun setIfMatch(
         @PathVariable name: String,
         @RequestParam value: String,
         @RequestParam(required = false) expected: String?
@@ -56,10 +59,10 @@ class FlagController(private val flags: FeatureFlagStore) {
     }
 
     /**
-     * 删除同步完成；L1 失败时抛出 `CacheWriteException`，不排队重试。
+     * 删除直接等待 L1 完成（挂起，不阻塞线程）；L1 失败时抛出 `CacheWriteException`，不排队重试。
      */
     @DeleteMapping("{name}")
-    fun delete(@PathVariable name: String) = flags.delete(name)
+    suspend fun delete(@PathVariable name: String) = flags.delete(name)
 
     private companion object {
         val HEX: HexFormat = HexFormat.of()
