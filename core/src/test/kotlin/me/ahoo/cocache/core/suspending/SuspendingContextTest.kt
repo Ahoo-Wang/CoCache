@@ -119,6 +119,7 @@ class SuspendingContextTest {
             { cache.invalidate("p") },
             { store.put("s", "1") },
             { store.getIfChanged("s", null) },
+            { store.getRemoteWithDigest("s") },
         ).map { resumedOn(Dispatchers.Unconfined, it) }
         loaderThread.get().assert().startsWith(RUNTIME_THREAD)
         resumed.forEach { it.assert().isNotEqualTo(IO_THREAD).startsWith(RUNTIME_THREAD) }

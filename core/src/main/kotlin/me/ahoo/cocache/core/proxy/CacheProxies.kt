@@ -55,7 +55,8 @@ import java.util.concurrent.ConcurrentHashMap
  *   `Continuation` 原样传过去，所以挂起视图走协程核心的原生路径，L2 命中不挂起、直接返回。挂起视图的读取经绑定到视图的方法句柄调用，
  *   视图的命中路径不内联进调用方（[ReadHandles]），其余方法经 `Method.invoke`。异常原样抛出；挂起方法在挂起之前抛出的
  *   受检异常经调用方的 `Continuation` 交还（否则会被 JDK 包装），调用方看到的仍是原始异常。
- * - 用户接口的 default 方法经 [DefaultMethods] 执行（API 类型没有 default 方法）：声明它的接口可访问时经
+ * - API 类型与视图类型声明的方法（含 API 类型自带的 default 方法，如 `Store.getRemoteWithDigest`）直接转发给引擎或视图；
+ *   用户接口声明的 default 方法（含用户接口对 API 方法的 default 重写）经 [DefaultMethods] 执行：声明它的接口可访问时经
  *   [InvocationHandler.invokeDefault]，包可见时（包括 `public` 接口继承的包可见基接口）经声明接口的私有查找取得的方法句柄。
  * - `equals` / `hashCode` 按代理对象身份；`toString` 显示接口与引擎。
  */
@@ -152,7 +153,7 @@ object CacheProxies {
             "${type.name} extends ${declared.simpleName}, but the target $target is not a ${apiType.simpleName}."
         }
         val handler: CacheHandler = when {
-            declared == apiType -> Handler(type, dispatcherOf(target), defaults)
+            declared == apiType -> Handler(type, apiType, dispatcherOf(target), defaults)
             else -> ViewHandler(type, target, viewOf(target, declared), declared, defaults)
         }
         @Suppress("UNCHECKED_CAST")
@@ -195,6 +196,7 @@ object CacheProxies {
 
     private class Handler(
         private val type: Class<*>,
+        private val apiType: Class<*>,
         val dispatcher: Dispatcher,
         private val defaults: DefaultMethods,
     ) : CacheHandler {
@@ -206,7 +208,7 @@ object CacheProxies {
             if (method.declaringClass == Any::class.java) {
                 return objectMethod(type, target, proxy, method, arguments)
             }
-            if (method.isDefault) {
+            if (method.isDefault && !method.declaringClass.isAssignableFrom(apiType)) {
                 return defaults.invoke(proxy, method, arguments)
             }
             val result = dispatcher.dispatch(method.name, arguments)
@@ -435,6 +437,7 @@ object CacheProxies {
             "delete" -> store.delete(args[0] as Any)
             "deleteIfMatch" -> store.deleteIfMatch(args[0] as Any, args[1] as Digest)
             "lookupRemote" -> store.lookupRemote(args[0] as Any)
+            "getRemoteWithDigest" -> store.getRemoteWithDigest(args[0] as Any)
             "getIfChanged" -> store.getIfChanged(args[0] as Any, args[1] as Digest?)
             "putIfMatch" -> if (args.size == 3) {
                 store.putIfMatch(args[0] as Any, args[1] as Digest?, args[2] as Any)

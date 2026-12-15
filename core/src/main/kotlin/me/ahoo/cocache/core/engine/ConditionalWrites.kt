@@ -34,28 +34,42 @@ import java.util.concurrent.CancellationException
 internal class ConditionalWrites<K : Any, V : Any>(private val engine: CoherentEngine<K, V>) {
 
     /**
-     * 条件读取（同步与异步共用的协程核心）。
+     * 条件读取（同步、异步与挂起视图共用的协程核心）。
      */
+    suspend fun getIfChanged(key: K, known: Digest?): ConditionalGet<V> =
+        readIfChanged(key, known, GET_IF_CHANGED)
+
+    /**
+     * 带摘要的远端读取（同步、异步与挂起视图共用的协程核心）：以 `known = null` 调用条件读取，只返回 [ConditionalGet.Current]。
+     */
+    suspend fun getRemoteWithDigest(key: K): ConditionalGet.Current<V> =
+        when (val result = readIfChanged(key, null, GET_REMOTE_WITH_DIGEST)) {
+            is ConditionalGet.Current -> result
+            ConditionalGet.Unchanged -> throw IllegalStateException(
+                "Cache[${engine.name}] - readIfChanged(null) returned Unchanged."
+            )
+        }
+
     @Suppress("TooGenericExceptionCaught")
-    suspend fun getIfChanged(key: K, known: Digest?): ConditionalGet<V> {
-        val conditional = engine.requireConditional("getIfChanged")
+    private suspend fun readIfChanged(key: K, known: Digest?, operation: String): ConditionalGet<V> {
+        val conditional = engine.requireConditional(operation)
         val storageKey = engine.storageKey(key)
         val read = try {
             uncancellable { conditional.readIfChanged(storageKey, known, engine.policy.readTimeout) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            throw conditionalReadFailure(e)
+            throw conditionalReadFailure(operation, e)
         }
-        return conditionalGetOf(storageKey, read)
+        return conditionalGetOf(storageKey, read, operation)
     }
 
     /**
      * 条件读取没有可降级的答案（它确认的就是 L1）：无论 `unknownRead` 如何都抛出。
      */
-    private fun conditionalReadFailure(error: Exception): CacheReadException {
+    private fun conditionalReadFailure(operation: String, error: Exception): CacheReadException {
         engine.metrics.remoteFailure()
-        return CacheReadException(engine.name, "getIfChanged", error)
+        return CacheReadException(engine.name, operation, error)
     }
 
     /**
@@ -64,24 +78,28 @@ internal class ConditionalWrites<K : Any, V : Any>(private val engine: CoherentE
      * 否则写入方或外部工具的缺陷留下的不一致，会让之后的 `getIfChanged` 对已知摘要一直回答 `Unchanged`。
      */
     @Suppress("TooGenericExceptionCaught")
-    private fun conditionalGetOf(storageKey: String, read: L1ConditionalRead): ConditionalGet<V> = when (read) {
+    private fun conditionalGetOf(
+        storageKey: String,
+        read: L1ConditionalRead,
+        operation: String
+    ): ConditionalGet<V> = when (read) {
         // 摘要只覆盖载荷：再确认这个值仍是本节点读得懂的格式
         is L1ConditionalRead.Unchanged -> if (read.format != engine.backendFormat) {
-            unreadableGet(storageKey, read.format, null)
+            unreadableGet(storageKey, read.format, null, operation)
         } else {
             engine.metrics.conditionalUnchanged()
             ConditionalGet.Unchanged
         }
 
         L1ConditionalRead.Absent -> ConditionalGet.Absent
-        is L1ConditionalRead.Unreadable -> unreadableGet(storageKey, read.format, null)
+        is L1ConditionalRead.Unreadable -> unreadableGet(storageKey, read.format, null, operation)
         is L1ConditionalRead.Changed -> if (read.format != engine.backendFormat) {
-            unreadableGet(storageKey, read.format, null)
+            unreadableGet(storageKey, read.format, null, operation)
         } else {
             try {
                 ConditionalGet.Present(engine.content.decodeValue(read.envelope), verifyConditional(read.envelope))
             } catch (e: Exception) {
-                unreadableGet(storageKey, read.format, e)
+                unreadableGet(storageKey, read.format, e, operation)
             }
         }
     }
@@ -98,8 +116,8 @@ internal class ConditionalWrites<K : Any, V : Any>(private val engine: CoherentE
     /**
      * 读不懂的内容：计入 `unknownFormats`，抛出（不修改 L1，[unknownFormat]），与条件写入的拒绝一致。
      */
-    private fun unreadableGet(storageKey: String, format: Int, error: Exception?): ConditionalGet<V> =
-        throw CacheReadException(engine.name, "getIfChanged", engine.unknownFormat(storageKey, format, error))
+    private fun unreadableGet(storageKey: String, format: Int, error: Exception?, operation: String): Nothing =
+        throw CacheReadException(engine.name, operation, engine.unknownFormat(storageKey, format, error))
 
     /**
      * 与 [CoherentEngine.putWithTtl] 相同的写入顺序（戳、L2 淘汰在 L1 前后各一次）；冲突与拒绝不修改 L1。非原子广播的后端上拒绝不广播，
@@ -201,5 +219,10 @@ internal class ConditionalWrites<K : Any, V : Any>(private val engine: CoherentE
         L1ConditionalWrite.Written -> true
         is L1ConditionalWrite.Conflict -> result.current == null
         is L1ConditionalWrite.Unreadable, null -> false
+    }
+
+    private companion object {
+        const val GET_IF_CHANGED = "getIfChanged"
+        const val GET_REMOTE_WITH_DIGEST = "getRemoteWithDigest"
     }
 }

@@ -58,7 +58,7 @@ Resolve the CoCache version from the build (`./gradlew :module:dependencies --co
 | Primary scope | Load |
 |---|---|
 | Choosing among `Cache`, `VersionedCache`, `Store`, `VersionedStore`, `SetStore`; declaring caches: interface or spec bean, names, storage keys, key encoding, loaders and externally sourced caches, `Lookup.Unknown` and `unknownRead`, codecs, `ttlOf`, `KeyFilter`, customizers, startup validation | `references/declare-caches.md` |
-| Write paths: invalidate after commit, `invalidate` vs `put`, read-modify-write on a `Store` with `getIfChanged` / `putIfMatch` / `deleteIfMatch`, versioned writers with `putIfNewer` / `invalidateIfNewer` / `evict` / `deleteIfNewer`, external writers, choosing `ttl`/`absent-ttl`/`local-max-age`, refresh-ahead, Redis down during writes and `outcomeUnknown` | `references/freshness.md` |
+| Write paths: invalidate after commit, `invalidate` vs `put`, read-modify-write on a `Store` with `getRemoteWithDigest` / `getIfChanged` / `putIfMatch` / `deleteIfMatch`, versioned writers with `putIfNewer` / `invalidateIfNewer` / `evict` / `deleteIfNewer`, external writers, choosing `ttl`/`absent-ttl`/`local-max-age`, refresh-ahead, Redis down during writes and `outcomeUnknown` | `references/freshness.md` |
 | `@Cacheable`/`@CachePut`/`@CacheEvict`, `sync = true`, the sync check, several cache managers | `references/spring-cache.md` |
 | A view over two caches (`JoinView`, `JoinCache`, `@JoinCacheable`) | `references/join-cache.md` |
 | A Redis-only set (`SetStore`) or a set that lives in the database | `references/set-store.md` |

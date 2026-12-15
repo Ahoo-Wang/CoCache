@@ -14,7 +14,7 @@ Use this rubric after resolving the actual diff and reading each changed cache d
 - A write path of cached data invalidates after the change is committed. Inside `@Transactional`, a direct `cache.invalidate` before or during the transaction is a defect; use `TransactionalInvalidator` or transaction-aware `@CacheEvict`.
 - A write path the diff adds or changes (repository method, SQL, job, consumer, admin endpoint) has a matching invalidation. Writers outside the application use `ExternalInvalidator` or the documented raw protocol, and delete before they publish.
 - `put` after a write is justified (the writer holds the final value); otherwise prefer `invalidate`. `put` is not expected to fill L2.
-- Several writers that read, change and write one `Store` value use `getIfChanged` / `putIfMatch` / `deleteIfMatch`, not `put`; ordered writers use a versioned type with `putIfNewer`.
+- Several writers that read, change and write one `Store` value use `getRemoteWithDigest` / `getIfChanged` / `putIfMatch` / `deleteIfMatch`, not `put`; ordered writers use a versioned type with `putIfNewer`.
 - Callers of authoritative writes and deletes (`Store` writes, `Store.delete`, `deleteIfMatch`, `purge`, `SetStore` writes, `VersionedCache.evict`) handle `CacheWriteException`: these never retry. A retry after `outcomeUnknown = true` is safe for the operation used. Code does not rely on `Cache.put` throwing to learn that Redis failed: under the default `invalidate-failure: retry` an outcome-unknown put returns and queues a compensating invalidation.
 - The invalidated key encodes exactly as the reader's key: same type, `keyExpression`/`KeyEncoder`, namespace and prefix.
 - `ttl` was not shortened, or `ttl: forever` removed, to hide a missing invalidation.

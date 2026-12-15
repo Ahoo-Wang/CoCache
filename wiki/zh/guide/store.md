@@ -1,6 +1,6 @@
 ---
 title: Store
-description: 唯一副本在 Redis 中的值的权威类型：何时用 Store，声明它，不申请 lease 的读取，put 与同步完成的 delete，用 getIfChanged、putIfMatch 与 deleteIfMatch 做条件写入，摘要，默认值，持久性，以及 Redis 故障。
+description: 唯一副本在 Redis 中的值的权威类型：何时用 Store，声明它，不申请 lease 的读取，put 与同步完成的 delete，用 getRemoteWithDigest、getIfChanged、putIfMatch 与 deleteIfMatch 做条件写入，摘要，默认值，持久性，以及 Redis 故障。
 ---
 
 # Store
@@ -10,7 +10,7 @@ description: 唯一副本在 Redis 中的值的权威类型：何时用 Store，
 | | `Store<K, V>` |
 |-|---------------|
 | 数据来自 | 你的写入 |
-| 读取 | `get`、`getAll`、`lookup`、`lookupAll`；`lookupRemote` 读取 Redis 此刻的值；`getIfChanged` 连同摘要读取 Redis |
+| 读取 | `get`、`getAll`、`lookup`、`lookupAll`；`lookupRemote` 读取 Redis 此刻的值；`getRemoteWithDigest` 与 `getIfChanged` 连同摘要读取 Redis |
 | 写入 | `put`、`putAll`（后写者胜）；`putIfMatch`（比较后写入） |
 | 删除 | `delete`、`deleteIfMatch`：同步完成，从不重试 |
 | Redis 读失败时 | `Lookup.Unknown`：`get` 抛出 `CacheReadException`，除非设置了 `unknownRead = ABSENT` |
@@ -105,15 +105,14 @@ flags.delete("dark-mode")                          // 同步完成；Redis 失�
 
 ## 条件写入 {#conditional-writes}
 
-多个写入方以“读出、修改、写回”的方式更新同一个值时（比如一个包含许多记录的文档），普通的 `put` 会丢失更新：两个写入方读到同一个值，后一个 `put` 覆盖了前一个。`putIfMatch` 只在 Redis 中仍是写入方读到的那个值时写入，`getIfChanged` 从 Redis 读出这个值及其摘要：
+多个写入方以“读出、修改、写回”的方式更新同一个值时（比如一个包含许多记录的文档），普通的 `put` 会丢失更新：两个写入方读到同一个值，后一个 `put` 覆盖了前一个。`putIfMatch` 只在 Redis 中仍是写入方读到的那个值时写入，`getRemoteWithDigest` 从 Redis 读出这个值及其摘要：
 
 ```kotlin
 fun update(key: String, change: (Document?) -> Document) {
     while (true) {
-        val current = store.getIfChanged(key, null)              // 读 Redis，从不读 L2
-        val (document, digest) = when (current) {
+        val (document, digest) = when (val current = store.getRemoteWithDigest(key)) { // 读 Redis，从不读 L2
             is ConditionalGet.Present -> current.value to current.digest
-            else -> null to null                                  // Absent：还没有值
+            ConditionalGet.Absent -> null to null                                       // 还没有值
         }
         when (store.putIfMatch(key, digest, change(document))) {
             is ConditionalPut.Written -> return
@@ -124,14 +123,15 @@ fun update(key: String, change: (Document?) -> Document) {
 ```
 
 - **摘要**是编解码输出的字节的 SHA-256（`Digest.algorithm` 为 `SHA-256`，`toString()` 输出 `SHA-256:<hex>`）。`Store` 在每次写入时计算它，保存在值的头部。`ConditionalGet.Present` 与 `ConditionalPut.Written` 都会返回它。把相等的值编码成不同字节的编解码（比如无序的 map）会得到不同的摘要。
+- **`getRemoteWithDigest(key)`** 读一次 Redis，返回 `ConditionalGet.Current`：`Present(value, digest)` 或 `Absent`，从不是 `Unchanged`，所以 `when` 或 Java 21 的 `switch` 只需这两种情形。供 `putIfMatch` / `deleteIfMatch` 的“读—改—写”使用；不需要摘要、只想知道 Redis 此刻存着什么及其到期时间时，用 [`lookupRemote`](#reading)。与 `getIfChanged` 一样，它重算 SHA-256，与保存的摘要不一致时抛出。
 - **`putIfMatch(key, expected, value)`** 在一个 Redis 脚本中比较并写入。`expected = null` 时只在 Redis 中没有值时写入：key 不存在、处于加载 lease 占位，或是负缓存。否则只在值的摘要等于 `expected` 时写入。冲突返回 `Conflict(current)`（Redis 中没有值时为 `null`），什么也不改：不写入、不改 TTL、不发失效消息。写入成功就是一次 `put`：同样的 TTL 规则（`ttlOf` 或策略，或 `ttl` 参数），同样使每个实例的 L2 失效，本实例的下一次读取能看到它。
 - **`deleteIfMatch(key, expected)`** 只在值的摘要等于 `expected` 时删除，返回 `Deleted` 或 `Conflict(current)`（Redis 中没有值时为 `null`）。与 `delete` 一样，它在返回之前完成，从不重试。
-- **`getIfChanged(key, known)`** 询问 Redis 这个值的摘要是否仍是 `known`。是则返回 `Unchanged`，不传输值。脚本只读值的头部、比较保存的摘要，所以确认一个值在 Redis 端的成本与它的大小无关，Redis 只回复两个整数。否则返回 `Present(value, digest)` 或 `Absent`。返回值时，CoCache 重算 SHA-256，与保存的摘要不一致时抛出。用它重新确认你在内存中持有的值：保存摘要，定期或收到失效时调用 `getIfChanged`。“读—改—写”中的那次读取仍用 `getIfChanged(key, null)`，因为 `putIfMatch` 需要摘要；只想知道 Redis 此刻存着什么时，用 [`lookupRemote`](#reading)。
-- **三者都绕过 L2。** 它们只读写 Redis，从不填充 L2。这个 store 的 L2 可能比 `getIfChanged` 返回的更旧，旧不过 `local-max-age`。
-- **失败：** Redis 故障时 `getIfChanged` 抛出 `CacheReadException`，与 `unknownRead` 无关，因为没有可以降级的答案。`putIfMatch` 与 `deleteIfMatch` 抛出 `CacheWriteException`。它们不是幂等的：异常的 `outcomeUnknown` 为 `true`（比如超时）时，先调用 `getIfChanged`；当前摘要等于 `Written` 本该返回的摘要，就说明写入已经生效。`outcomeUnknown = false` 表示写入没有发生。
+- **`getIfChanged(key, known)`** 询问 Redis 这个值的摘要是否仍是 `known`。是则返回 `Unchanged`，不传输值。脚本只读值的头部、比较保存的摘要，所以确认一个值在 Redis 端的成本与它的大小无关，Redis 只回复两个整数。否则返回 `Present(value, digest)` 或 `Absent`。返回值时，CoCache 重算 SHA-256，与保存的摘要不一致时抛出。用它重新确认你在内存中持有的值：保存摘要，定期或收到失效时调用 `getIfChanged`。调用 `getIfChanged(key, null)` 的行为与 `getRemoteWithDigest(key)` 相同，只是返回类型仍包含 `Unchanged`。
+- **四者都绕过 L2。** 它们只读写 Redis，从不填充 L2。这个 store 的 L2 可能比 `getRemoteWithDigest` 或 `getIfChanged` 返回的更旧，旧不过 `local-max-age`。
+- **失败：** Redis 故障时 `getRemoteWithDigest` 与 `getIfChanged` 抛出 `CacheReadException`，与 `unknownRead` 无关，因为没有可以降级的答案。`putIfMatch` 与 `deleteIfMatch` 抛出 `CacheWriteException`。它们不是幂等的：异常的 `outcomeUnknown` 为 `true`（比如超时）时，先调用 `getRemoteWithDigest`（或 `getIfChanged`）；当前摘要等于 `Written` 本该返回的摘要，就说明写入已经生效。`outcomeUnknown = false` 表示写入没有发生。
 - **ABA：** 摘要相等只证明值是你读到的那一份，不证明其间什么都没发生。结果未知的写入可能迟到执行，匹配上之后又以相同内容写入的值；迟到的 `deleteIfMatch` 会删掉它。需要严格顺序的写入方使用 [`VersionedStore`](./versioned-store.md)。
 - **没有原子广播时**（`sharded` [频道模式](../operations/index.md#channel-mode)，或启动探测退回时），失效消息在脚本之后发布。写入在 Redis 中生效而发布失败时，调用抛出 `CacheWriteException`。重放同一个写入会返回 `Conflict(current)`，其中的摘要就是你自己的值的摘要（`deleteIfMatch` 则是当前没有值的冲突），CoCache 会再发一次失效消息，让其它实例丢弃旧副本。其它冲突不发布任何东西。
-- **读不懂的内容**不会被一个方法当作空值、被另一个方法当作值。更高版本的 CoCache 写入的值、集合、没有摘要的值（派生缓存写入的）、带版本的值、墓碑或被淘汰的带版本 key，都会让三者抛出异常（`cause` 为 `ForeignFormatException`），key 原样保留。编解码无法解码的值，或载荷与摘要不符的值，让 `getIfChanged` 抛出；`putIfMatch` 与 `deleteIfMatch` 看不到编解码，所以在无法解码的值上只会返回 `Conflict`，从不改动它。本版本读不懂的格式的内容（比如其它程序写入的值）同样让它们抛出：它永远不算“没有值”，`putIfMatch(key, null, value)` 不会覆盖它。
+- **读不懂的内容**不会被一个方法当作空值、被另一个方法当作值。更高版本的 CoCache 写入的值、集合、没有摘要的值（派生缓存写入的）、带版本的值、墓碑或被淘汰的带版本 key，都会让四者抛出异常（`cause` 为 `ForeignFormatException`），key 原样保留。编解码无法解码的值，或载荷与摘要不符的值，让 `getRemoteWithDigest` 与 `getIfChanged` 抛出；`putIfMatch` 与 `deleteIfMatch` 看不到编解码，所以在无法解码的值上只会返回 `Conflict`，从不改动它。本版本读不懂的格式的内容（比如其它程序写入的值）同样让它们抛出：它永远不算“没有值”，`putIfMatch(key, null, value)` 不会覆盖它。
 - **所有写入方都必须用 `putIfMatch`。** 普通的 `put` 不做检查，仍会压过并发的“读—改—写”。
 
 [异步视图](./async.md)与[挂起视图](./coroutines.md)有同样的方法。
@@ -178,7 +178,7 @@ cocache:
       read-only: true      # false 让声明为只读的 store 在本实例上可写
 ```
 
-- **读取照旧**：`get`、`getAll`、`lookup`、`lookupAll`、`lookupRemote` 与 `getIfChanged`，L2、失败与往返次数都不变。Redis 上以只读脚本（`EVALSHA_RO`）发出，各一次往返。
+- **读取照旧**：`get`、`getAll`、`lookup`、`lookupAll`、`lookupRemote`、`getRemoteWithDigest` 与 `getIfChanged`，L2、失败与往返次数都不变。Redis 上以只读脚本（`EVALSHA_RO`）发出，各一次往返。
 - **照常收到失效。**其它实例的 `put` 或 `delete` 经频道到达本实例，本实例丢掉 L2 副本。
 - **每个写入都在应用内拒绝**，抛出 `UnsupportedOperationException`，在触及 L2、Redis 或频道之前：同步、异步与挂起视图的 `put`、`putAll`、`delete`、`putIfMatch`、`deleteIfMatch`，以及端点的按 key `DELETE` 与 `POST`（`400`）。清空本实例的 L2（`clearLocal`）照常可用。经把 store 声明为读写的实例写入。
 - **创建时检查它要用到的权限**：对 key 前缀的一次读取，然后是订阅。缺少权限时创建失败，并指明要放行什么。它不需要读写 store 创建时检查的权限（发布、原子广播探测）。

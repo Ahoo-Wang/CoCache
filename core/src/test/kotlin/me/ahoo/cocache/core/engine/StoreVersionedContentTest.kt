@@ -44,7 +44,7 @@ import java.util.concurrent.ExecutionException
  */
 class StoreVersionedContentTest {
     /**
-     * 五种读取入口 × 三种视图都按读不懂失败（`CacheReadException`）。
+     * 六种读取入口 × 三种视图都按读不懂失败（`CacheReadException`）。
      */
     @ParameterizedTest
     @MethodSource("reads")
@@ -125,6 +125,7 @@ class StoreVersionedContentTest {
         "getAll" -> cache.getAll(listOf("k"))
         "lookup" -> cache.lookup("k")
         "lookupAll" -> cache.lookupAll(listOf("k"))
+        "getRemoteWithDigest" -> cache.getRemoteWithDigest("k")
         else -> cache.lookupRemote("k")
     }
 
@@ -133,6 +134,7 @@ class StoreVersionedContentTest {
         "getAll" -> cache.async().getAll(listOf("k")).get()
         "lookup" -> cache.async().lookup("k").get()
         "lookupAll" -> cache.async().lookupAll(listOf("k")).get()
+        "getRemoteWithDigest" -> cache.async().getRemoteWithDigest("k").get()
         else -> cache.async().lookupRemote("k").get()
     }
 
@@ -141,6 +143,7 @@ class StoreVersionedContentTest {
         "getAll" -> cache.suspending().getAll(listOf("k"))
         "lookup" -> cache.suspending().lookup("k")
         "lookupAll" -> cache.suspending().lookupAll(listOf("k"))
+        "getRemoteWithDigest" -> cache.suspending().getRemoteWithDigest("k")
         else -> cache.suspending().lookupRemote("k")
     }
 
@@ -168,7 +171,8 @@ class StoreVersionedContentTest {
             "getAll",
             "lookup",
             "lookupAll",
-            "lookupRemote"
+            "lookupRemote",
+            "getRemoteWithDigest"
         ).flatMap { operation ->
             listOf("sync", "async", "suspending").map { view -> Arguments.of(operation, view) }
         }

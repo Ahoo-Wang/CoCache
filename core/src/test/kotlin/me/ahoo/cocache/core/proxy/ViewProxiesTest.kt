@@ -21,6 +21,8 @@ import me.ahoo.cocache.api.AsyncSetStore
 import me.ahoo.cocache.api.AsyncStore
 import me.ahoo.cocache.api.Cache
 import me.ahoo.cocache.api.CacheLoader
+import me.ahoo.cocache.api.ConditionalGet
+import me.ahoo.cocache.api.ConditionalPut
 import me.ahoo.cocache.api.Lookup
 import me.ahoo.cocache.api.ReadableCache
 import me.ahoo.cocache.api.SuspendingCache
@@ -190,13 +192,18 @@ class ViewProxiesTest {
         val tokens = factory.create(Tokens::class.java, storeSpec<String, String>("token") { codec = StringCodec })
         tokens.put("t", "v")
         tokens.get("t").assert().isEqualTo("v")
+        val current = tokens.getRemoteWithDigest("t") as ConditionalGet.Present
+        current.value.assert().isEqualTo("v")
+        tokens.getRemoteWithDigest("missing").assert().isEqualTo(ConditionalGet.Absent)
         tokens.sync().assert().isSameAs(CacheProxies.targetOf(tokens))
         val asyncTokens = factory.create(
             AsyncTokens::class.java,
             storeSpec<String, String>("async-token") { codec = StringCodec }
         )
-        asyncTokens.put("t", "v").join()
+        val written = asyncTokens.putIfMatch("t", null, "v").join() as ConditionalPut.Written
+        asyncTokens.getRemoteWithDigest("t").join().assert().isEqualTo(ConditionalGet.Present("v", written.digest))
         asyncTokens.delete("t").join()
+        asyncTokens.getRemoteWithDigest("t").join().assert().isEqualTo(ConditionalGet.Absent)
         asyncTokens.get("t").join().assert().isNull()
         val members = factory.create(
             Members::class.java,

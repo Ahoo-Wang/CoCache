@@ -2126,6 +2126,56 @@ abstract class EngineSpec {
     }
 
     /**
+     * 带摘要的远端读取（`Store.getRemoteWithDigest`）：总是读 L1 一次，只回答 Present（含摘要，供 `putIfMatch` 读—改—写）
+     * 或 Absent，绕过本地 L2 且不写入 L2；不受 `unknownRead` 影响，L1 失败与读不懂的内容总是抛出且不修改 L1。
+     */
+    @Test
+    fun getRemoteWithDigestAnswersFromRemoteBypassingLocal() {
+        assumeDeclared(L1Capability.CONDITIONAL)
+        val store = nodeA.store(storeSpec { unknownRead = UnknownReadMode.ABSENT })
+        store.getRemoteWithDigest("k").assert().isEqualTo(ConditionalGet.Absent)
+
+        // 本地缓存了“不存在”，L1 被绕过协议写入（没有广播）：lookup 仍回答本地副本，getRemoteWithDigest 回答 L1 且不填 L2
+        store.lookup("k").assert().isInstanceOf(Lookup.Absent::class.java)
+        writeAuthoritativeSilently("k", TestCodec.encode("v1"))
+        store.lookup("k").assert().isInstanceOf(Lookup.Absent::class.java)
+        val first = store.getRemoteWithDigest("k")
+        first.assert().isEqualTo(ConditionalGet.Present("v1", digestOf("v1")))
+        store.lookup("k").assert().withFailMessage { "getRemoteWithDigest must not fill L2" }
+            .isInstanceOf(Lookup.Absent::class.java)
+
+        // 拿到的摘要可直接用于 putIfMatch 读—改—写
+        val digest = (first as ConditionalGet.Present).digest
+        val written = store.putIfMatch("k", digest, "v2")
+        written.assert().isEqualTo(ConditionalPut.Written(digestOf("v2")))
+        store["k"].assert().isEqualTo("v2")
+        // L2 中是 v2，L1 被绕过协议改成了 v3：getRemoteWithDigest 读到 v3 且不改写 L2
+        writeAuthoritativeSilently("k", TestCodec.encode("v3"))
+        store.getRemoteWithDigest("k").assert().isEqualTo(ConditionalGet.Present("v3", digestOf("v3")))
+        store["k"].assert().isEqualTo("v2")
+
+        store.delete("k")
+        store.getRemoteWithDigest("k").assert().isEqualTo(ConditionalGet.Absent)
+
+        // 读不懂的内容（没有摘要段的值）总是抛出，L1 不动
+        writeRemoteSilently("bare", TestCodec.encode("v"))
+        val unreadable = runCatching { store.getRemoteWithDigest("bare") }.exceptionOrNull()
+        unreadable.assert().isInstanceOf(CacheReadException::class.java)
+        unreadable?.cause.assert().isInstanceOf(ForeignFormatException::class.java)
+        remoteValue("bare").assert().isEqualTo("v")
+
+        // L1 读取失败总是抛出：声明了 unknownRead = ABSENT 也一样（lookup 此时回答 Absent）
+        backend.failAll = true
+        try {
+            runCatching { store.getRemoteWithDigest("k") }.exceptionOrNull()
+                .assert().isInstanceOf(CacheReadException::class.java)
+            store.lookup("other").assert().isInstanceOf(Lookup.Absent::class.java)
+        } finally {
+            backend.failAll = false
+        }
+    }
+
+    /**
      * 远端读取（`Store.lookupRemote`，X3）：总是读 L1 一次，只回答 Present / Absent。本地 L2 中的副本（含“不存在”的副本）比 L1 旧时
      * `lookup` 仍回答 L2，`lookupRemote` 回答 L1；它不写 L2，也不改变 L1。L1 读取失败与读不懂的内容总是抛出，与 `unknownRead` 无关。
      */
@@ -2190,6 +2240,10 @@ abstract class EngineSpec {
                 }
                 withinReadTimeout("getIfChanged") {
                     runCatching { store.getIfChanged("c", null) }.exceptionOrNull()
+                        .assert().isInstanceOf(CacheReadException::class.java)
+                }
+                withinReadTimeout("getRemoteWithDigest") {
+                    runCatching { store.getRemoteWithDigest("c") }.exceptionOrNull()
                         .assert().isInstanceOf(CacheReadException::class.java)
                 }
             }
@@ -2267,6 +2321,8 @@ abstract class EngineSpec {
 
         cache.getIfChanged("negative", null).assert().isEqualTo(ConditionalGet.Absent)
         cache.getIfChanged("leased", digestOf("x")).assert().isEqualTo(ConditionalGet.Absent)
+        cache.getRemoteWithDigest("negative").assert().isEqualTo(ConditionalGet.Absent)
+        cache.getRemoteWithDigest("leased").assert().isEqualTo(ConditionalGet.Absent)
         cache.putIfMatch("negative", digestOf(""), "v").assert().isEqualTo(ConditionalPut.Conflict(null))
         cache.putIfMatch("negative", null, "v").assert().isEqualTo(ConditionalPut.Written(digestOf("v")))
         cache.putIfMatch("leased", null, "v").assert().isEqualTo(ConditionalPut.Written(digestOf("v")))
