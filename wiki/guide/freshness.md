@@ -118,7 +118,7 @@ public void rename(String id, String name) {
 - Without an active transaction, it invalidates immediately.
 - Only thread-bound transactions (`PlatformTransactionManager`, such as JDBC or JPA) are visible to it. In a reactive transaction (`ReactiveTransactionManager`, such as R2DBC, including `@Transactional` suspend functions), it invalidates immediately, which is before the commit. There, invalidate after the transaction ends, outside its boundary.
 
-`@CacheEvict` and `@CachePut` on CoCache caches are deferred to after the commit as well. On rollback, `@CacheEvict` still invalidates and `@CachePut` is dropped. `@CacheEvict(beforeInvocation = true)` invalidates at once and again when the transaction ends. See [Spring Cache](./spring-cache.md#transactions).
+`@CacheEvict` and `@CachePut` on CoCache caches are deferred to after the commit as well. On rollback, `@CacheEvict` still invalidates and `@CachePut` is dropped. If the commit outcome is unknown, both invalidate. `@CacheEvict(beforeInvocation = true)` invalidates at once and again when the transaction ends. See [Spring Cache](./spring-cache.md#transactions).
 
 ## Writers outside your application {#external-writers}
 

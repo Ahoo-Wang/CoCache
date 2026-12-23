@@ -185,13 +185,16 @@ class TransactionNestingRollbackTest {
     }
 
     /**
-     * 恢复外层时抛出异常，Spring 不再注册外层的同步，外层随后回滚时没有人回调它：由监听器补上，内层移交的填充与外层推迟的写入照样失效。
+     * 恢复外层时抛出异常，Spring 不再注册外层的同步，外层随后回滚时没有人回调它：由监听器补上，内层移交的填充与外层推迟的写入照样失效，
+     * 推迟的 `clear` 照常执行（清空所有 key 的本地副本）。
      */
     @Test
     fun theOuterIsCompletedEvenWhenItsSynchronizationIsLost() {
         commit("filled", "committed")
         commit("put", "committed")
+        commit("cleared", "committed")
         othersRead("put")
+        othersRead("cleared")
         runCatching {
             ordersTx.executeWithoutResult {
                 TransactionSynchronizationManager.registerSynchronization(
@@ -203,10 +206,12 @@ class TransactionNestingRollbackTest {
                 )
                 orders.write("filled", "draft")
                 springUsers.put("put", "draft")
+                springUsers.clear()
                 auditTx.executeWithoutResult { users["filled"].assert().isEqualTo("draft") }
             }
         }.exceptionOrNull()?.message.assert().isEqualTo("cannot resume")
         admin.inspect("put").remote.state.assert().isEqualTo(KeyInspection.RemoteState.MISS)
+        admin.inspect("cleared").local.assert().isNull()
         othersRead("filled").assert().isEqualTo("committed")
         othersRead("put").assert().isEqualTo("committed")
     }

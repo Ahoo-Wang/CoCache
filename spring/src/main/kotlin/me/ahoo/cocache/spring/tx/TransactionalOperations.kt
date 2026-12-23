@@ -41,8 +41,10 @@ internal fun interface InvalidationFailureHandler {
  * - **提交**：先失效全部登记的 key（同一缓存的 key 合并为一次 [Cache.invalidateAll]，去重并保持登记顺序），
  *   再按登记顺序执行写入。写入之后对同一缓存、同一 key 登记的失效**取代**它（写入不执行）：先 `@CachePut` 再
  *   `@CacheEvict` 的结果是失效，否则提交之后写回的是被删除之前的值；写入之前登记的失效不影响它。
- * - **回滚或提交结果未知**：只失效（同步 API 的 loader 在调用方线程上参与事务，事务内的读穿透可能已经把未提交的数据写入 L1），
- *   写入丢弃。
+ * - **回滚**：只失效（同步 API 的 loader 在调用方线程上参与事务，事务内的读穿透可能已经把未提交的数据写入 L1），写入丢弃。
+ * - **提交结果未知**（[Outcome.UNKNOWN]，如数据库已经提交、提交调用却报错）：写入既不能执行（数据可能没有提交），也不能只是丢弃
+ *   （数据可能已经提交，缓存中的旧值会留到 `ttl`），改为失效它的 key（[invalidateWrites]）；`clear` 照常执行。登记的失效照常执行。
+ *   尝试过提交（[commitAttempted]）之后，Spring 报告回滚也算结果未知：`JpaTransactionManager`（Hibernate）在提交报错时总是这样报告。
  * - **回滚到 savepoint**（`NESTED`、编程式 savepoint）：立即失效到目前为止登记的全部 key，登记保留，事务结束时照常再失效一次；
  *   丢弃 savepoint 之后登记的写入。savepoint 之后登记的失效保留，多余的失效无害。不抛出：Spring 在回滚数据库到 savepoint
  *   之前调用它，抛出会跳过数据库的回滚。
@@ -89,7 +91,7 @@ internal class TransactionalOperations private constructor(private val manager: 
 
     /**
      * @param entry [entryOf] 的结果；`clear` 为 `null`
-     * @param target 移交给外层事务时失效 [key] 的去向
+     * @param target 写入改为失效 [key] 时（结果未知、移交给外层事务、随 savepoint 丢弃）的去向
      */
     private class Write(val entry: Any?, val sequence: Int, val target: Target, val key: Any?, val action: Runnable)
 
@@ -148,6 +150,24 @@ internal class TransactionalOperations private constructor(private val manager: 
     }
 
     private var phase = Phase.OPEN
+
+    /**
+     * 本事务已经开始提交（[beforeCommit]、[committing]）：之后即使 Spring 报告回滚，也不能说明数据没有提交（[outcomeOf]）。
+     */
+    private var commitAttempted = false
+
+    /**
+     * 本事务的结果（[complete]）。
+     */
+    private enum class Outcome {
+        COMMITTED,
+        ROLLED_BACK,
+
+        /**
+         * 数据源可能已经提交，也可能没有：提交（或回滚）报错（[outcomeOf]），或本事务的同步没有得到回调（[abandoned]）。
+         */
+        UNKNOWN,
+    }
 
     /**
      * 本事务尚未开始执行提交或回滚操作：进入 [Phase.COMPLETING] / [Phase.COMPLETED] 之后数据源已经提交或回滚，
@@ -233,7 +253,7 @@ internal class TransactionalOperations private constructor(private val manager: 
     /**
      * 登记提交之后执行的写入。[key] 为 `null` 的写入（`clear`）不会被取代，也不取代其它写入。[action] 自己处理失败，不应抛出。
      * 本事务正在执行提交操作或已经完成时立即执行；正在执行提交操作时先取代尚未执行的同 key 写入。外层事务仍未结束时改为移交给它
-     * （[adopt]，见类注释），[onFailure] 是其中失效 [key] 失败的去向。
+     * （[adopt]，见类注释）。写入改为失效 [key] 时（移交，或提交结果未知），[onFailure] 是失效失败的去向。
      */
     fun afterCommit(cache: Cache<*, *>, key: Any?, onFailure: InvalidationFailureHandler? = null, action: Runnable) {
         if (phase == Phase.OPEN) {
@@ -290,17 +310,29 @@ internal class TransactionalOperations private constructor(private val manager: 
     }
 
     /**
+     * 提交结果未知：推迟的写入改为登记失效它的 key（见类注释），由 [complete] 与其它登记的失效一起执行；`clear` 留在 [writes] 中。
+     * 被取代的写入跳过：取代它的失效已经登记。
+     *
+     * @return 没有去向的登记失败，同 [invalidateDiscarded]
+     */
+    private fun invalidateWrites(): Exception? {
+        val puts = writes.filter { it.key != null && !isSuperseded(it) }
+        writes.removeAll { it.key != null }
+        return invalidateDiscarded(this, puts)
+    }
+
+    /**
      * 本事务结束时把登记移交给外层事务 [outer]（见类注释）：登记的失效与填充总是移交；没有被取代的写入在提交时移交（[adopt]），
-     * 回滚时丢弃，只移交它的 key（[invalidateDiscarded]）。
+     * 回滚时丢弃，只移交它的 key（[invalidateDiscarded]）。结果未知时只剩下 `clear`（[invalidateWrites]），与提交一样移交。
      *
      * @return 移交写入时没有去向的失效失败
      */
-    private fun handOver(outer: TransactionalOperations, committed: Boolean): Exception? {
+    private fun handOver(outer: TransactionalOperations, outcome: Outcome): Exception? {
         for ((target, keys) in keysByTarget) {
             outer.registerInvalidation(target.cache, keys, target.onFailure)
         }
         outer.filled += filled
-        if (!committed) {
+        if (outcome == Outcome.ROLLED_BACK) {
             return invalidateDiscarded(outer, writes)
         }
         var failure: Exception? = null
@@ -317,15 +349,36 @@ internal class TransactionalOperations private constructor(private val manager: 
      */
     private fun outer(): TransactionalOperations? = OpenTransactions.visibleTo(manager).firstOrNull()
 
+    /**
+     * Spring 只在提交时、调用数据源提交之前回调它，回滚（业务异常、`setRollbackOnly`）不回调。本同步在其它同步的 `beforeCommit` 中才
+     * 第一次注册时收不到（Spring 对同步列表的快照调用回调），由 [committing] 补上。
+     */
+    override fun beforeCommit(readOnly: Boolean) {
+        commitAttempted = true
+    }
+
     override fun afterCommit() {
-        complete(committed = true)
+        complete(Outcome.COMMITTED)
     }
 
     /**
-     * 兜底，已经完成时什么也不做：回滚或提交结果未知只失效；提交（`afterCommit` 没有执行，见类注释）照常执行写入。
+     * 兜底，已经完成时什么也不做：回滚只失效；提交（`afterCommit` 没有执行，见类注释）照常执行写入；其它都是结果未知（[outcomeOf]）。
      */
     override fun afterCompletion(status: Int) {
-        complete(committed = status == TransactionSynchronization.STATUS_COMMITTED)
+        complete(outcomeOf(status))
+    }
+
+    /**
+     * 尝试过提交之后报告的回滚按结果未知处理：提交抛出的不是 `TransactionException`（`JdbcTransactionManager` 与 `JpaTransactionManager`
+     * 把它翻译成 `DataAccessException`），或 `rollbackOnCommitFailure` 为 `true` 时，Spring 先回滚，回滚没有报错就报告
+     * `STATUS_ROLLED_BACK`，而数据库可能在报错之前已经提交（应答丢失），这次回滚什么也没有撤销。
+     *
+     * 数据库其实没有提交时（如提交时的约束冲突，或排在后面的同步在 `beforeCommit` 中抛出）分不出来，只是多失效几次。
+     */
+    private fun outcomeOf(status: Int): Outcome = when (status) {
+        TransactionSynchronization.STATUS_COMMITTED -> Outcome.COMMITTED
+        TransactionSynchronization.STATUS_ROLLED_BACK -> if (commitAttempted) Outcome.UNKNOWN else Outcome.ROLLED_BACK
+        else -> Outcome.UNKNOWN
     }
 
     override fun savepoint(savepoint: Any) {
@@ -387,32 +440,27 @@ internal class TransactionalOperations private constructor(private val manager: 
         get() = TransactionSynchronizationManager.isSynchronizationActive() && this in TransactionSynchronizationManager.getSynchronizations()
 
     /**
-     * 本事务已经结束，它的同步却没有得到回调（[OpenTransactions.ended]）；正常结束时已经执行过，什么也不做。结果未知，只失效，
-     * 包括推迟的写入的 key。失败只记录日志：事务已经结束，抛给调用方也没有意义。
+     * 本事务已经结束，它的同步却没有得到回调（[OpenTransactions.ended]）；正常结束时已经执行过，什么也不做。按结果未知处理
+     * （[Outcome.UNKNOWN]）。失败只记录日志：事务已经结束，抛给调用方也没有意义。
      */
     @Suppress("TooGenericExceptionCaught")
     fun abandoned() {
-        if (phase != Phase.OPEN) {
-            return
-        }
         try {
-            val failure = invalidateDiscarded(this, writes.toList())
-            complete(committed = false)
-            failure?.let { throw it }
+            complete(Outcome.UNKNOWN)
         } catch (e: Exception) {
             log.warn("Failed to invalidate the keys of a transaction whose synchronization was lost.", e)
         }
     }
 
     /**
-     * 只执行一次：先失效登记的 key；回滚、提交结果未知或回滚过 savepoint 时再失效本事务内的填充（机制 1）；提交时最后执行没有被
-     * 取代的写入（推迟的写入是本事务提交的值，不被填充的失效删掉），外层事务仍未结束时改为移交给它（[handOver]）；最后抛出没有去向的失效失败。
+     * 只执行一次：先失效登记的 key（结果未知时包括推迟的写入的 key，[invalidateWrites]）；回滚、结果未知或回滚过 savepoint 时再失效
+     * 本事务内的填充（机制 1）；提交时最后执行没有被取代的写入（推迟的写入是本事务提交的值，不被填充的失效删掉），结果未知时只剩下
+     * `clear`，外层事务仍未结束时改为移交给它（[handOver]）；最后抛出没有去向的失效失败。
      *
      * 执行期间（[Phase.COMPLETING]）去向与写入的失败处理可能经同一份登记补偿：补偿立即执行，取代尚未执行的同 key 写入（每个写入在
      * 执行之前才比较序号）。本线程上绑定为 [active]：`afterCompletion` 中同步已经清除，补偿也要找到这份登记。
      */
-    @Suppress("TooGenericExceptionCaught")
-    private fun complete(committed: Boolean) {
+    private fun complete(outcome: Outcome) {
         if (phase != Phase.OPEN) {
             return
         }
@@ -420,18 +468,15 @@ internal class TransactionalOperations private constructor(private val manager: 
         val outer = completing.get()
         completing.set(this)
         try {
-            var failure = invalidateTargets()
-            if (!committed || savepointRolledBack) {
-                try {
-                    FillKey.invalidateAll(unregisteredFills())
-                } catch (e: Exception) {
-                    failure = failure?.apply { addSuppressed(e) } ?: e
-                }
+            var failure = if (outcome == Outcome.UNKNOWN) invalidateWrites() else null
+            failure = merge(failure, invalidateTargets())
+            if (outcome != Outcome.COMMITTED || savepointRolledBack) {
+                failure = merge(failure, invalidateFills())
             }
             val enclosing = outer()
             if (enclosing != null) {
-                failure = merge(failure, handOver(enclosing, committed))
-            } else if (committed) {
+                failure = merge(failure, handOver(enclosing, outcome))
+            } else if (outcome != Outcome.ROLLED_BACK) {
                 runWrites()
             }
             failure?.let { throw it }
@@ -439,6 +484,17 @@ internal class TransactionalOperations private constructor(private val manager: 
             phase = Phase.COMPLETED
             if (outer == null) completing.remove() else completing.set(outer)
         }
+    }
+
+    /**
+     * 失效本事务内的填充（机制 1）；失败时返回它。
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private fun invalidateFills(): Exception? = try {
+        FillKey.invalidateAll(unregisteredFills())
+        null
+    } catch (e: Exception) {
+        e
     }
 
     /**
@@ -596,12 +652,26 @@ internal class TransactionalOperations private constructor(private val manager: 
          * 当前事务的登记：在当前事务自己的同步列表中查找，第一次登记时注册。调用方保证事务同步已激活。
          */
         fun current(): TransactionalOperations {
-            TransactionSynchronizationManager.getSynchronizations()
-                .firstOrNull { it is TransactionalOperations }
-                ?.let { return it as TransactionalOperations }
+            existing()?.let { return it }
             val operations = TransactionalOperations(OpenTransactions.currentManager())
             TransactionSynchronizationManager.registerSynchronization(operations)
             return operations
+        }
+
+        /**
+         * 当前事务已有的登记；没有登记过时为 `null`。调用方保证事务同步已激活。
+         */
+        private fun existing(): TransactionalOperations? =
+            TransactionSynchronizationManager.getSynchronizations().firstNotNullOfOrNull { it as? TransactionalOperations }
+
+        /**
+         * 当前事务即将提交（[TransactionNestingListener.beforeCommit]，此时全部同步的 `beforeCommit` 都已执行）：在其中才第一次注册的登记
+         * 收不到自己的 [TransactionalOperations.beforeCommit]，在这里补上。
+         */
+        fun committing() {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                existing()?.commitAttempted = true
+            }
         }
     }
 }

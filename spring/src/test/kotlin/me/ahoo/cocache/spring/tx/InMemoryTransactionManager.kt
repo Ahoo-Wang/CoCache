@@ -32,7 +32,23 @@ internal class InMemoryTransactionManager : AbstractPlatformTransactionManager()
      */
     private val current = ThreadLocal<MutableMap<String, String>?>()
 
+    /**
+     * 提交没有生效就抛出（[commitFailure]）。
+     */
     var failCommit = false
+
+    /**
+     * 提交已经生效，之后才抛出（如提交的应答丢失）。
+     */
+    var failAfterCommit = false
+
+    /**
+     * 提交失败时抛出的异常，决定 Spring 以什么状态回调 `afterCompletion`：
+     * - `TransactionException`（默认）：`STATUS_UNKNOWN`；
+     * - 其它异常，如 `JdbcTransactionManager` 与 `JpaTransactionManager` 由 `SQLException` 翻译成的 `DataAccessException`：先回滚
+     *   （提交已经生效时什么也撤销不了），再以 `STATUS_ROLLED_BACK` 回调。
+     */
+    var commitFailure: (String) -> RuntimeException = ::TransactionSystemException
 
     init {
         isNestedTransactionAllowed = true
@@ -80,10 +96,16 @@ internal class InMemoryTransactionManager : AbstractPlatformTransactionManager()
     ) = current.set(suspendedResources as MutableMap<String, String>)
 
     override fun doCommit(status: DefaultTransactionStatus) {
+        val writes = requireNotNull(current.get())
         if (failCommit) {
-            throw TransactionSystemException("Commit failed.")
+            // 没有生效的写入与回滚之后一样读不到（[doRollback]）
+            writes.clear()
+            throw commitFailure("Commit failed.")
         }
-        committed.putAll(requireNotNull(current.get()))
+        committed.putAll(writes)
+        if (failAfterCommit) {
+            throw commitFailure("Committed, but the acknowledgement was lost.")
+        }
     }
 
     /**
