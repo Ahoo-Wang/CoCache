@@ -191,14 +191,23 @@ internal class TransactionalOperations private constructor(private val manager: 
         }
     }
 
-    private fun registerInvalidation(cache: Cache<*, *>, keys: Collection<Any>, onFailure: InvalidationFailureHandler?) {
+    /**
+     * 不能无损编码的 key 由 [FillKey.evictLocal] 拒绝，因此先淘汰、再登记：留下登记的话，再次登记它时不再检查，事务结束时
+     * 同一批的失效都随它失败。
+     */
+    private fun registerInvalidation(
+        cache: Cache<*, *>,
+        keys: Collection<Any>,
+        onFailure: InvalidationFailureHandler?
+    ) {
         val current = ++sequence
         for (key in keys) {
             val fillKey = FillKey.of(cache, key)
-            supersededAt[fillKey ?: Entry(cache, key)] = current
-            if (fillKey != null && registered.add(fillKey)) {
+            if (fillKey != null && fillKey !in registered) {
                 fillKey.evictLocal()
+                registered.add(fillKey)
             }
+            supersededAt[fillKey ?: Entry(cache, key)] = current
         }
         keysByTarget.getOrPut(Target(cache, onFailure)) { LinkedHashSet() }.addAll(keys)
     }
@@ -242,8 +251,9 @@ internal class TransactionalOperations private constructor(private val manager: 
      * 接过内层事务已经提交的一次写入（见类注释），不执行它：立即失效 [key]，并登记到本事务结束之后再失效一次。
      * `clear`（[key] 为 `null`）只清空本地副本，没有值可以写错：立即执行一次，本事务提交之后再执行一次。
      *
-     * @return 没有去向的立即失效的失败
+     * @return 没有去向的登记或立即失效的失败。登记会拒绝不能无损编码的 key，推迟写入时没有检查：这样的失败只影响它自己
      */
+    @Suppress("UNCHECKED_CAST")
     fun adopt(cache: Cache<*, *>, key: Any?, onFailure: InvalidationFailureHandler?, action: Runnable): Exception? {
         val target = Target(cache, onFailure)
         if (key == null) {
@@ -251,21 +261,32 @@ internal class TransactionalOperations private constructor(private val manager: 
             action.run()
             return null
         }
-        registerInvalidation(cache, listOf(key), onFailure)
-        return invalidateTarget(target, listOf(key))
+        val keys = listOf(key)
+        return reporting(target, keys) {
+            registerInvalidation(cache, keys, onFailure)
+            (cache as Cache<Any, *>).invalidateAll(keys)
+        }
     }
 
     /**
      * 丢弃的写入改为在 [transaction] 结束时失效它的 key（见类注释），`clear` 照常执行：它对应的数据不一定随写入一起回滚。
+     *
+     * @return 没有去向的登记失败，同 [adopt]
      */
-    private fun invalidateDiscarded(transaction: TransactionalOperations, discarded: List<Write>) {
+    private fun invalidateDiscarded(transaction: TransactionalOperations, discarded: List<Write>): Exception? {
+        var failure: Exception? = null
         for (write in discarded) {
             if (write.key == null) {
                 transaction.writes += Write(null, ++transaction.sequence, write.target, null, write.action)
-            } else {
-                transaction.registerInvalidation(write.target.cache, listOf(write.key), write.target.onFailure)
+                continue
             }
+            val keys = listOf(write.key)
+            val error = reporting(write.target, keys) {
+                transaction.registerInvalidation(write.target.cache, keys, write.target.onFailure)
+            }
+            failure = merge(failure, error)
         }
+        return failure
     }
 
     /**
@@ -280,17 +301,13 @@ internal class TransactionalOperations private constructor(private val manager: 
         }
         outer.filled += filled
         if (!committed) {
-            invalidateDiscarded(outer, writes)
-            return null
+            return invalidateDiscarded(outer, writes)
         }
         var failure: Exception? = null
         for (write in writes) {
-            if (isSuperseded(write)) {
-                continue
+            if (!isSuperseded(write)) {
+                failure = merge(failure, outer.adopt(write.target.cache, write.key, write.target.onFailure, write.action))
             }
-            val error = outer.adopt(write.target.cache, write.key, write.target.onFailure, write.action) ?: continue
-            val first = failure
-            if (first == null) failure = error else first.addSuppressed(error)
         }
         return failure
     }
@@ -355,7 +372,10 @@ internal class TransactionalOperations private constructor(private val manager: 
             val discarded = writes.drop(mark)
             writes.subList(mark, writes.size).clear()
             if (manager != null) {
-                invalidateDiscarded(this, discarded)
+                // 不抛出：同上，抛出会跳过数据库的回滚
+                invalidateDiscarded(this, discarded)?.let {
+                    log.warn("Failed to register invalidations for the writes discarded on savepoint rollback.", it)
+                }
             }
         }
     }
@@ -376,8 +396,9 @@ internal class TransactionalOperations private constructor(private val manager: 
             return
         }
         try {
-            invalidateDiscarded(this, writes.toList())
+            val failure = invalidateDiscarded(this, writes.toList())
             complete(committed = false)
+            failure?.let { throw it }
         } catch (e: Exception) {
             log.warn("Failed to invalidate the keys of a transaction whose synchronization was lost.", e)
         }
@@ -409,10 +430,7 @@ internal class TransactionalOperations private constructor(private val manager: 
             }
             val enclosing = outer()
             if (enclosing != null) {
-                val error = handOver(enclosing, committed)
-                if (error != null) {
-                    failure = failure?.apply { addSuppressed(error) } ?: error
-                }
+                failure = merge(failure, handOver(enclosing, committed))
             } else if (committed) {
                 runWrites()
             }
@@ -457,10 +475,31 @@ internal class TransactionalOperations private constructor(private val manager: 
     /**
      * 失效一个去向的 [keys]：失败交给去向，没有去向时返回它。
      */
-    @Suppress("TooGenericExceptionCaught", "UNCHECKED_CAST")
-    private fun invalidateTarget(target: Target, keys: Collection<Any>): Exception? {
+    @Suppress("UNCHECKED_CAST")
+    private fun invalidateTarget(target: Target, keys: Collection<Any>): Exception? = reporting(target, keys) {
+        (target.cache as Cache<Any, *>).invalidateAll(keys)
+    }
+
+    /**
+     * 保留第一个失败，[next] 作为它的 suppressed。
+     */
+    private fun merge(first: Exception?, next: Exception?): Exception? {
+        if (first == null) {
+            return next
+        }
+        if (next != null && next !== first) {
+            first.addSuppressed(next)
+        }
+        return first
+    }
+
+    /**
+     * 对一个去向的 [keys] 执行 [block]：失败交给去向，没有去向时返回它。
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private inline fun reporting(target: Target, keys: Collection<Any>, block: () -> Unit): Exception? {
         try {
-            (target.cache as Cache<Any, *>).invalidateAll(keys)
+            block()
         } catch (e: Exception) {
             val onFailure = target.onFailure ?: return e
             onFailure.failed(e, keys)
