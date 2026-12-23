@@ -118,7 +118,7 @@ public void rename(String id, String name) {
 - 没有活动事务时立即失效。
 - 它只看得到线程绑定的事务（`PlatformTransactionManager`，如 JDBC、JPA）。在响应式事务中（`ReactiveTransactionManager`，如 R2DBC，包括 `@Transactional` 挂起函数），它立即失效，也就是在提交之前。这种情况请在事务结束之后、事务边界之外失效。
 
-CoCache 缓存上的 `@CacheEvict` 与 `@CachePut` 同样推迟到提交之后；回滚时 `@CacheEvict` 照样失效，`@CachePut` 被丢弃；`@CacheEvict(beforeInvocation = true)` 立即失效，事务结束时再失效一次。见 [Spring Cache](./spring-cache.md#transactions)。
+CoCache 缓存上的 `@CacheEvict` 与 `@CachePut` 同样推迟到提交之后；回滚时 `@CacheEvict` 照样失效，`@CachePut` 被丢弃；提交结果未知时两者都失效；`@CacheEvict(beforeInvocation = true)` 立即失效，事务结束时再失效一次。见 [Spring Cache](./spring-cache.md#transactions)。
 
 ## 应用之外的写入方 {#external-writers}
 
