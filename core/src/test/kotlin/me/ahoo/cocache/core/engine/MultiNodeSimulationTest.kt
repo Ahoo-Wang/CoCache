@@ -98,13 +98,28 @@ class MultiNodeSimulationTest {
         Simulation(FILL_AFTER_COMMIT_SEED).run()
     }
 
+    /**
+     * 带版本的写入（`putIfNewer`、`evict`）同样经 [ScriptedBackend] 排队，在乱序、故障、超时与崩溃下验证 G1、G2 与令牌守恒。
+     */
+    @Test
+    fun versionedWritesAreCoherentUnderReorderAndFaults() {
+        val simulations = List(VERSIONED_WRITE_SEEDS) {
+            Simulation(it.toLong(), asyncVersionedWrites = true).also { simulation -> simulation.run() }
+        }
+        simulations.sumOf { it.advancedFills }.assert().isGreaterThan(0)
+    }
+
     private class Read(val node: Int, val keys: List<String>, val floors: Map<String, Long>, val future: CompletableFuture<*>)
 
     private class Write(val node: Int, val key: String, val version: Long, val future: CompletableFuture<*>)
 
     private class Load(val key: String, val snapshot: String?, val future: CompletableFuture<String?>)
 
-    private class Simulation(private val seed: Long, private val trace: Boolean = false) {
+    private class Simulation(
+        private val seed: Long,
+        private val trace: Boolean = false,
+        private val asyncVersionedWrites: Boolean = false,
+    ) {
         private val random = Random(seed)
         private val scheduler = TestCoroutineScheduler()
         private val dispatcher = StandardTestDispatcher(scheduler)
@@ -122,7 +137,12 @@ class MultiNodeSimulationTest {
             get() = backend.advancedFills.get()
 
         // 订阅者收到的是编码 key（S4），即这里的 key
-        private val backend = ScriptedBackend(memory, ledger, scriptEvents = true) { keys, filled ->
+        private val backend = ScriptedBackend(
+            memory,
+            ledger,
+            scriptEvents = true,
+            scriptVersioned = asyncVersionedWrites
+        ) { keys, filled ->
             keys.associate { key ->
                 val version = filled[key] ?: versions.getValue(key)
                 applied[key] = maxOf(applied.getValue(key), version)
@@ -131,7 +151,7 @@ class MultiNodeSimulationTest {
         }
         private val nodeIds = List(NODES) { node -> NodeId(ByteArray(NodeId.SIZE) { (node + 1).toByte() }) }
         private val asyncSource = random.nextBoolean()
-        private val versioned = random.nextBoolean()
+        private val versioned = asyncVersionedWrites || random.nextBoolean()
         private val loads = ArrayList<Load>()
         private val runtimes = List(NODES) { node ->
             CacheRuntime.builder()
@@ -281,11 +301,24 @@ class MultiNodeSimulationTest {
         private fun startWrite() {
             val node = liveNode() ?: return
             val key = KEYS.random(random)
+            val cache = caches[node]
+            if (asyncVersionedWrites) {
+                val versionedCache = cache as VersionedCache<String, String>
+                if (random.nextInt(3) == 0) {
+                    log("write node[$node] $key evict")
+                    writes += Write(node, key, 0L, versionedCache.async().evict(key))
+                } else {
+                    val version = versions.getValue(key) + 1
+                    versions[key] = version
+                    log("write node[$node] $key -> $version putIfNewer")
+                    writes += Write(node, key, version, versionedCache.async().putIfNewer(key, valueOf(key), version))
+                }
+                return
+            }
             val version = versions.getValue(key) + 1
             versions[key] = version
             val how = if (versioned) random.nextInt(3) else 0
             log("write node[$node] $key -> $version ${listOf("invalidate", "putIfNewer", "evict")[how]}")
-            val cache = caches[node]
             val future: CompletableFuture<*> = when (how) {
                 // 带版本的缓存上没有普通的失效：运维清除（DEL + 广播，不重试）与它等价
                 0 -> if (cache is VersionedCache) cache.async().purge(key) else (cache as Cache).async().invalidate(key)
@@ -466,6 +499,7 @@ class MultiNodeSimulationTest {
         private const val NODES = 3
         private const val MIN_ALIVE = 2
         private const val SEEDS = 300
+        private const val VERSIONED_WRITE_SEEDS = 100
         private const val REPLAY_SEED = 42L
         private const val FILL_AFTER_COMMIT_SEED = 530L
         private const val STEPS = 150

@@ -21,6 +21,6 @@ import me.ahoo.cocache.example.model.User
 /**
  * 接口式声明：时长单位为秒，数据源按 `CacheLoader<String, User>` 泛型匹配（见 [me.ahoo.cocache.example.config.UserCacheConfiguration]）。
  */
-@CoCache(keyPrefix = "user:", ttl = 120)
+@CoCache(ttl = 120)
 @CaffeineCache(maximumSize = 1_000_000, expireAfterAccess = 120)
 interface UserCache : Cache<String, User>

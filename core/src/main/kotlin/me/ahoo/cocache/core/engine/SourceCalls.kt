@@ -32,6 +32,7 @@ import me.ahoo.cocache.core.SourceLoadTimeoutException
 import me.ahoo.cocache.core.internal.Futures
 import me.ahoo.cocache.core.internal.LoadingKeys
 import me.ahoo.cocache.core.internal.SingleFlight
+import me.ahoo.cocache.core.internal.acquireWithin
 import me.ahoo.cocache.core.internal.awaitOriginal
 import me.ahoo.cocache.core.internal.awaitUncancellable
 import me.ahoo.cocache.core.internal.ensureNotInterrupted
@@ -196,6 +197,7 @@ internal class SourceCalls<K : Any, V : Any>(
      * 回源并发上限（只计 leader）、耗时统计与回源观测，只包住回源调用本身。许可在回源结束时恰好归还一次（含失败、取消）。
      */
     private suspend fun <R> guardedLoad(operation: LoadOperation, keyCount: Int, block: suspend () -> R): R {
+        ensureNotInterrupted()
         val semaphore = permits
         semaphore?.let { acquirePermit(it) }
         try {
@@ -214,17 +216,10 @@ internal class SourceCalls<K : Any, V : Any>(
     /**
      * 在 `acquireTimeout` 内取得回源许可，否则以 [SourceLoadRejectedException] 拒绝（计入 `loadRejected`）。
      * 等待挂起协程：同步变体停在调用方线程上（`runBlocking` 的事件循环），异步变体不占线程；同步与异步的等待者按到达顺序交接。
-     * 等待被取消（运行时关闭、线程中断）时不取得许可，也不泄漏许可。
+     * 等待被取消（运行时关闭、线程中断）时不取得许可；到时或取消与许可的交接同时发生时也不泄漏许可（[acquireWithin]）。
      */
     private suspend fun acquirePermit(semaphore: Semaphore) {
-        if (semaphore.tryAcquire()) {
-            return
-        }
-        val acquired = withTimeoutOrNull(load.acquireTimeout.toMillis()) {
-            semaphore.acquire()
-            true
-        }
-        if (acquired == null) {
+        if (!semaphore.acquireWithin(load.acquireTimeout)) {
             metrics.loadRejected()
             throw SourceLoadRejectedException(name, load)
         }

@@ -202,7 +202,7 @@ class ProductService(@Qualifier("product") private val products: Cache<String, P
 | 类型 | 需要 |
 |------|------|
 | `Cache` | 只需基本的存储 |
-| `Store` | 条件读写（`getIfChanged`、`putIfMatch`、`deleteIfMatch`） |
+| `Store` | 条件读写（`getRemoteWithDigest`、`getIfChanged`、`putIfMatch`、`deleteIfMatch`） |
 | `VersionedCache`、`VersionedStore` | 按版本写入 |
 | `SetStore` | 集合成员 |
 
@@ -340,35 +340,41 @@ keyFilter = KeyFilter { encodedKey -> !bloom.mightContain(encodedKey) }
 `Lookup.Known` 是 `Present` 与 `Absent` 的密封父类型。只返回答案的读取以它为返回类型，在 `lookup` 会返回 `Unknown` 的情形抛出，所以匹配它的结果只需两种情形；`Store` 与 `VersionedStore` 上读取 Redis 此刻的值的 [`lookupRemote`](./store.md#reading) 就是这样的读取。对 `Lookup` 本身的匹配仍是上面三种情形。
 
 - **谁会得到 `Unknown`**：没有数据源的读取（`Store`、`VersionedStore`、`SetStore`，以及外部来源的 `Cache` 上不带 loader 的读取），以及设置了 `readFailure = THROW` 时带数据源的读取。默认情况下带数据源的读取改为从数据源加载。
-- **`unknownRead`** 设在 `CacheSpec`（只限外部来源）、`StoreSpec` 或 `VersionedStoreSpec` 上，决定不带 loader 的读取遇到 `Unknown` 时返回什么：`THROW`（默认），或 `ABSENT`：返回 `null`（`Lookup.Absent`）且什么也不缓存，下一次读取重新访问 Redis。它与 `get` 一样作用于 `getVersioned`，不作用于 `getIfChanged`、`lookupRemote` 与带 loader 的读取，`SetStore` 没有它。在 spec 中、接口上的 `@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)`、[定制器](#customizer)或 `cocache.caches.[name].unknown-read` 中设置（见[配置](./configuration.md#policy-properties)），全局层都不设置它。
+- **`unknownRead`** 设在 `CacheSpec`（只限外部来源）、`StoreSpec` 或 `VersionedStoreSpec` 上，决定不带 loader 的读取遇到 `Unknown` 时返回什么：`THROW`（默认），或 `ABSENT`：返回 `null`（`Lookup.Absent`）且什么也不缓存，下一次读取重新访问 Redis。它与 `get` 一样作用于 `getVersioned`，不作用于 `getRemoteWithDigest`、`getIfChanged`、`lookupRemote` 与带 loader 的读取，`SetStore` 没有它。在 spec 中、接口上的 `@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)`、[定制器](#customizer)或 `cocache.caches.[name].unknown-read` 中设置（见[配置](./configuration.md#policy-properties)），全局层都不设置它。
 - **`getAll`** 先完成其余每个 key（释放 lease、写回加载结果），再抛出 `CacheReadException`：`unknownKeys` 是没有答案的 key，`partialResult` 是已经得到的值。`lookupAll(keys)` 改为对每个 key 返回一个 `Lookup`，不抛出。
 - 加载超时（`load-timeout`）与被拒绝的加载（`load-max-concurrent`）不是 Redis 故障：它们抛出各自的异常，`lookup` 也一样。
 - 每个 `Unknown` 计入 `cocache.reads.unknown`（含按 `ABSENT` 换算的），那次 Redis 故障本身计入 `cocache.remote.failures`。
 
-**重试还是降级。** `CacheFailures.isTransient(error)`（`cocache-core`）判定一次失败是否是暂时的，调用方据此提供后备结果或稍后重试，不必逐个捕获异常类型：
+**重试还是降级。** `CacheFailures`（`cocache-core`）判定暂时失败并提供降级辅助，调用方据此提供后备结果或稍后重试，不必逐个捕获异常类型，也不必在调用处写宽泛的 `catch`：
 
 ::: code-group
 
 ```kotlin [Kotlin]
-val user = try {
-    users[id]
-} catch (e: RuntimeException) {
-    if (CacheFailures.isTransient(e)) fallback(id) else throw e
-}
+// 同步或挂起调用（内联函数：支持 suspend 与非局部 return）
+val user = CacheFailures.recoverTransient({ users[id] }) { fallback(id) }
+
+// 异步调用
+val future = CacheFailures.recoverTransient(users.async().get(id)) { fallback(id) }
 ```
 
 ```java [Java]
-users.async().get(id).exceptionally(e -> {
-    if (CacheFailures.isTransient(e)) return fallback(id);
-    throw new CompletionException(e);
-});
+// 同步调用
+User user = CacheFailures.recoverTransient(() -> users.get(id), e -> fallback(id));
+
+// 异步调用（后备逻辑本身返回 CompletionStage 时改用 recoverTransientCompose）
+CompletableFuture<User> future = CacheFailures.recoverTransient(
+    users.async().get(id),
+    e -> fallback(id)
+);
 ```
 
 :::
 
+只需分类判断时直接调用 `CacheFailures.isTransient(error)`：
+
 - `true`：超时、被拒绝或被取消的加载（`SourceLoadTimeoutException`、`SourceLoadRejectedException`、`SourceLoadCancelledException`），以及失败的 Redis 读写（`CacheReadException`、`CacheWriteException`）；Redis 中是这个版本读不懂的内容（cause 为 `ForeignFormatException`）时除外：重试读到的仍是同一份内容，要升级实例或处理那个 key。
-- `false`：其余异常，包括你的 loader 自己抛出的异常，以及后端缺少能力时的 `UnsupportedOperationException`。
-- 它先拆开 `CompletionException` 与 `ExecutionException`，所以可以直接传入 `join()`、`get()` 或 `exceptionally` 交给你的异常。
+- `false`：其余异常，包括你的 loader 自己抛出的异常、`CancellationException`、`InterruptedException`，以及后端缺少能力时的 `UnsupportedOperationException`。
+- `isTransient` 与 `recoverTransient` 都会先拆开 `CompletionException` 与 `ExecutionException`，交给后备逻辑的是拆包后的底层异常，非暂时失败原样传播（异步辅助中不再二次包装 `CompletionException`）；`Error` 从不被捕获。
 - [结果未知](./freshness.md#redis-down)的写入也是暂时的失败，但重试之前先确认它是否已经生效。
 
 ## 编解码 {#codecs}

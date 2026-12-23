@@ -273,6 +273,7 @@ class RedisL1StoreUnitTest {
         refuse = { terminated }
         val writes: List<suspend () -> Any?> = listOf(
             { store.put("k", Envelope.Scalar("v".toByteArray()), null, frame("k")) },
+            { store.fill(Fill("k", token(), Envelope.Scalar("v".toByteArray(), 2), null)) },
             { store.conditional().deleteIfMatch("k", Digest(ByteArray(Digest.SIZE)), frame("k")) },
             { store.versioned().evictKeepingVersion("k", null, frame("k")) },
             { store.sets().addMembers("k", listOf("m".toByteArray()), null, frame("k")) },
@@ -286,7 +287,9 @@ class RedisL1StoreUnitTest {
         val rejected = L1RejectedException("rejected")
         refuse = { rejected }
         caller.start { store.put("k", Envelope.Absent, null, frame("k")) }.failure().assert().isSameAs(rejected)
+        caller.start { store.fill(Fill("k", token(), Envelope.Absent, null)) }.failure().assert().isSameAs(rejected)
         dispatched.assert().isEmpty()
+        released().assert().isEmpty()
     }
 
     /**

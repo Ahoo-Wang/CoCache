@@ -47,10 +47,10 @@ class NullDecodeTest {
     )
 
     /**
-     * `Store` 的四种读取都以 `CacheReadException` 失败；条目保留，条件创建仍与它冲突。
+     * `Store` 的五种读取都以 `CacheReadException` 失败；条目保留，条件创建仍与它冲突。
      */
     @ParameterizedTest
-    @ValueSource(strings = ["get", "lookup", "lookupRemote", "getIfChanged"])
+    @ValueSource(strings = ["get", "lookup", "lookupRemote", "getIfChanged", "getRemoteWithDigest"])
     fun aStoreFailsOnANullDecode(operation: String) {
         val cache = store()
         cache.put("k", NULL_PAYLOAD)
@@ -59,6 +59,7 @@ class NullDecodeTest {
                 "get" -> cache["k"]
                 "lookup" -> cache.lookup("k")
                 "lookupRemote" -> cache.lookupRemote("k")
+                "getRemoteWithDigest" -> cache.getRemoteWithDigest("k")
                 else -> cache.getIfChanged("k", null)
             }
         }
@@ -78,10 +79,12 @@ class NullDecodeTest {
         cache["k"].assert().isEqualTo("value")
         (cache.lookupRemote("k") as Lookup.Present).value.assert().isEqualTo("value")
         (cache.getIfChanged("k", null) as ConditionalGet.Present).value.assert().isEqualTo("value")
+        (cache.getRemoteWithDigest("k") as ConditionalGet.Present).value.assert().isEqualTo("value")
         cache.delete("k")
         cache["k"].assert().isNull()
         cache.lookupRemote("k").assert().isInstanceOf(Lookup.Absent::class.java)
         cache.getIfChanged("k", null).assert().isEqualTo(ConditionalGet.Absent)
+        cache.getRemoteWithDigest("k").assert().isEqualTo(ConditionalGet.Absent)
     }
 
     /**

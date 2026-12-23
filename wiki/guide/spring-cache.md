@@ -99,10 +99,13 @@ cocache:
     degrade-on-error: true
 ```
 
-The starter then gives Spring's cache interceptor a `DegradingCacheErrorHandler`. For CoCache caches only, it logs a read failure or a write failure as a `WARN` (no stack trace, no key; with `DEBUG` enabled for that logger, it logs at `DEBUG` with the stack trace instead) and doesn't rethrow it. Spring then treats the read as a miss and runs the method, and the result isn't cached. The method is the source, so the cached copy can be skipped. Everything else goes to the handler you had before, the one from your `CachingConfigurer` or Spring's default:
+The starter then gives Spring's cache interceptor a `DegradingCacheErrorHandler`. For CoCache caches only, it logs a read failure or a write failure as a `WARN` (without the key, and without a stack trace unless `DEBUG` is enabled for that logger) and doesn't rethrow it. Spring then treats the read as a miss and runs the method, and the result isn't cached. The method is the source, so the cached copy can be skipped. Everything else goes to the handler you had before, the one from your `CachingConfigurer` or Spring's default:
 
-- failures on other caches, and
+- failures on other caches,
+- read failures that aren't this cache's own Redis failures, such as a rejected load (`load-max-concurrent`), a load timeout (`load-timeout`), or a method body that failed to read another cache: when the handler doesn't rethrow, Spring runs the method anyway, which would switch off the concurrency limit during a Redis outage, and
 - failed invalidations and clears on CoCache caches (`@CacheEvict`, and `@CachePut` with a `null` result). With the default `invalidate-failure: retry` these never fail. With `throw` you asked to see the failure.
+
+Don't combine it with `read-failure: throw`. A `sync = true` read then ends in a read failure during a Redis outage too, and once that is let through, the method runs without the `load-max-concurrent` limit.
 
 Without Spring Boot, return `DegradingCacheErrorHandler(yourHandler)` from `CachingConfigurer.errorHandler()`.
 
@@ -127,8 +130,8 @@ With `spring-tx` on the classpath, the starter wraps the manager in CoCache's tr
 |------------|-------------|--------------|
 | `@CacheEvict` | `evict(key)` | Registered with the transaction. The key is invalidated after the commit **and** after a rollback. |
 | `@CacheEvict(beforeInvocation = true)` | `evictIfPresent(key)` | Invalidated at once, as Spring requires, and registered as well, so it's invalidated again after the commit or rollback. |
-| `@CachePut` | `put(key, value)` | Written after the commit. Dropped on rollback. A `null` result is an invalidation and is registered like `@CacheEvict`. |
-| `@CacheEvict(allEntries = true)` | `clear()` | This instance's L2 is cleared after the commit. Dropped on rollback. |
+| `@CachePut` | `put(key, value)` | Written after the commit. Dropped on rollback. If the commit outcome is unknown, the key is invalidated instead. A `null` result is an invalidation and is registered like `@CacheEvict`. |
+| `@CacheEvict(allEntries = true)` | `clear()` | This instance's L2 is cleared after the commit, or when the commit outcome is unknown. Dropped on rollback. |
 | `@CacheEvict(allEntries = true, beforeInvocation = true)` | `invalidate()` | This instance's L2 is cleared at once. |
 
 Outside a transaction, every operation runs at once.
@@ -137,12 +140,15 @@ Why the decorator does this:
 
 - **Invalidate after the commit.** Invalidating before the commit would let a concurrent read cache the old row. For `beforeInvocation = true`, the invalidation after the commit removes an old row that a read on another instance loaded between the eviction and the commit.
 - **Invalidate after a rollback too.** A `@Cacheable(sync = true)` read in the same transaction runs inside it and can load a row you wrote but never committed. Spring's decorator skips `@CacheEvict` on rollback, which would leave that row in Redis until `ttl`.
+- **Invalidate when the outcome is unknown.** A commit can fail with an exception although the database applied it, for example when the connection drops before the reply arrives. Spring then reports the outcome as unknown, or reports a rollback: with JPA and Hibernate always, with JDBC when the rollback that follows succeeds. In either case, writing the `@CachePut` value could cache a row that was never committed, and dropping it could leave the old value in the cache until `ttl`. CoCache invalidates the key, so the next read loads whatever the database holds. A commit that really failed, for example on a constraint violation, looks the same and costs one extra invalidation. A rollback without a commit attempt (your method threw, or called `setRollbackOnly`) still drops the value. `@CacheEvict` invalidates in every case.
+
+  Without the starter, also register `TransactionNestingListener` on your transaction manager, even if you have only one. Otherwise CoCache can't recognize the commit attempt when a transaction first uses it in another synchronization's `beforeCommit`, such as a `@TransactionalEventListener(phase = BEFORE_COMMIT)`.
 - **Later evictions win.** At the commit, CoCache runs the invalidations first, then the writes. A `@CachePut` followed by a `@CacheEvict` of the same key ends with the key evicted, and a `@CacheEvict` followed by a `@CachePut` ends with the new value.
 - **Savepoints.** When a `NESTED` transaction (or a programmatic savepoint) rolls back, writes registered after the savepoint are dropped, and registered keys are invalidated at once.
 
 ### Loads inside a transaction {#transactional-loads}
 
-Synchronous reads also watch the transaction they run in. This covers `@Cacheable(sync = true)` and direct `get`, `lookup`, `getAll`, `lookupAll` and `get(key, loader)` calls on any CoCache cache that has a source. It applies only to a read-write transaction of a `PlatformTransactionManager`. Read-only transactions, async and suspending calls, and reactive transactions aren't watched.
+Synchronous reads also watch the transaction they run in. This covers `@Cacheable(sync = true)` and direct `get`, `lookup`, `getAll`, `lookupAll` and `get(key, loader)` calls on any CoCache cache that has a source. It applies only to a read-write transaction of a `PlatformTransactionManager`, and to a read-only one [nested in a read-write transaction of another manager](./freshness.md#transactions). Other read-only transactions, async and suspending calls, and reactive transactions aren't watched.
 
 - **A rollback invalidates what the transaction loaded** (`invalidate-fills-on-rollback`, on by default). A load inside the transaction can read a row you wrote but haven't committed, and cache it in Redis, or only in this instance's L2 when Redis failed. CoCache records every key the transaction loaded into a cache, and invalidates them when the transaction rolls back, when its commit outcome is unknown, or when a `NESTED` transaction rolls back to its savepoint. A commit leaves them alone: they hold committed data. The exception is a transaction that rolled back to a savepoint. Spring calls every synchronization's `savepointRollback` before it rolls the database back, so another synchronization that reads the cache there loads rows that are about to be rolled back. Such a transaction therefore also invalidates everything it loaded when it commits, before its deferred `@CachePut` writes run, so those writes stay. Keys it had loaded by the rollback also load privately for the rest of the transaction, as registered keys do. A nested transaction that ends normally changes nothing. You don't have to register anything, so this also covers a transaction that never calls `@CacheEvict`. Until the rollback, other callers can still read the uncommitted value from Redis: the rollback shortens that window from `ttl` to the length of the transaction.
 - **Registered keys load privately** (`fill-in-transaction`, default `registered-keys`). Once a key is registered for invalidation in the transaction (`@CacheEvict`, `TransactionalInvalidator`), loading it again in the same transaction doesn't touch Redis, L2 or other callers. The value goes to that caller only, and the load is counted in `cocache.fills.gated`. Registering also drops this instance's copy at once, so the next read in the transaction misses and loads your own write. That isn't guaranteed: another thread can put the committed value back into L2 first. `private` makes every load inside a read-write transaction private, so a read that misses L2 always calls the source. `allow` turns this off.

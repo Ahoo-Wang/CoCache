@@ -45,6 +45,9 @@ class ConditionalFormatTest {
         @Volatile
         var reported: Int? = null
 
+        @Volatile
+        var forceUnchanged: Boolean = false
+
         override val atomicBroadcast: Boolean get() = delegate.atomicBroadcast
         override val format: Int get() = delegate.format
         override val channel: InvalidationChannel get() = delegate.channel
@@ -52,6 +55,9 @@ class ConditionalFormatTest {
         override fun store(keyspace: Keyspace): L1Store = object : ForwardingL1Store(delegate.store(keyspace)) {
             private val conditional = object : ForwardingConditionalL1Store(requireNotNull(delegate.conditional())) {
                 override suspend fun readIfChanged(key: String, known: Digest?, timeout: Duration?): L1ConditionalRead {
+                    if (forceUnchanged) {
+                        return L1ConditionalRead.Unchanged(reported ?: format)
+                    }
                     val read = delegate.readIfChanged(key, known, timeout)
                     val reported = reported ?: return read
                     return when (read) {
@@ -83,7 +89,16 @@ class ConditionalFormatTest {
                     error.assert().isInstanceOf(CacheReadException::class.java)
                     requireNotNull(error?.cause as? ForeignFormatException).format.assert().isEqualTo(format)
                 }
+                val remoteError = runCatching { cache.getRemoteWithDigest("k") }.exceptionOrNull()
+                remoteError.assert().isInstanceOf(CacheReadException::class.java)
+                (remoteError as CacheReadException).operation.assert().isEqualTo("getRemoteWithDigest")
+                requireNotNull(remoteError.cause as? ForeignFormatException).format.assert().isEqualTo(format)
             }
+            // 防御性检查：异常的后端对 known = null 返回 Unchanged 时抛出 IllegalStateException
+            backend.reported = null
+            backend.forceUnchanged = true
+            runCatching { cache.getRemoteWithDigest("k") }.exceptionOrNull()
+                .assert().isInstanceOf(IllegalStateException::class.java)
         }
     }
 }

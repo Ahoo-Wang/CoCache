@@ -50,21 +50,24 @@ When Redis is the only copy (`Store`) and several writers update one value by re
 
 ```kotlin
 while (true) {
-    val current = store.getIfChanged(key, null)                          // Redis only, never L2
-    val (doc, digest) = (current as? ConditionalGet.Present)?.let { it.value to it.digest } ?: (null to null)
+    val (doc, digest) = when (val current = store.getRemoteWithDigest(key)) { // Redis only, never L2
+        is ConditionalGet.Present -> current.value to current.digest
+        ConditionalGet.Absent -> null to null
+    }
     if (store.putIfMatch(key, digest, change(doc)) is ConditionalPut.Written) break   // Conflict: read again
 }
 ```
 
+- `getRemoteWithDigest(key)` (since 8.3.0): reads Redis once and returns `ConditionalGet.Current` (`Present(value, digest)` or `Absent`, never `Unchanged`). Use it for the read of a read-modify-write where `putIfMatch` or `deleteIfMatch` needs the digest.
 - `putIfMatch(key, expected, value)`: one atomic compare-and-write; `expected = null` means "only if Redis holds no value" (absent, lease or negative entry). A conflict changes nothing and broadcasts nothing. A write behaves like `put` (TTL, fencing, no L2 fill).
 - `deleteIfMatch(key, expected)`: one atomic compare-and-delete; returns `ConditionalDelete.Deleted` or `Conflict(current)`. Synchronous and never retried, like `delete`.
 - `getIfChanged(key, known)`: `Unchanged` without transferring the value when its digest still equals `known`, otherwise `Present(value, digest)` or `Absent`. Use it to revalidate a value held in memory.
-- The digest is the SHA-256 of the payload (`Digest.algorithm`, `toString()` = `SHA-256:<hex>`), written by every `Store` write into the value's header. A value without a digest (written by another type) or a versioned value makes these methods throw (`ForeignFormatException` cause). `Store` reads, and `getIfChanged` returning a value, recompute the digest and fail on a mismatch.
+- The digest is the SHA-256 of the payload (`Digest.algorithm`, `toString()` = `SHA-256:<hex>`), written by every `Store` write into the value's header. A value without a digest (written by another type) or a versioned value makes these methods throw (`ForeignFormatException` cause). `Store` reads, and `getRemoteWithDigest` / `getIfChanged` returning a value, recompute the digest and fail on a mismatch.
 - ABA: a digest compares content, not history. A value changed and changed back matches again; use a `VersionedStore` when writers must be ordered.
-- Neither touches L2. `getIfChanged` throws `CacheReadException` on a Redis failure regardless of `unknownRead`; `putIfMatch` and `deleteIfMatch` throw `CacheWriteException` and are not idempotent: when `outcomeUnknown` is `true`, re-read before retrying. Without atomic broadcast, a conflict whose digest is the caller's own value republishes the invalidation, so a replay repairs a lost publish.
+- None of them touches L2. `getRemoteWithDigest` and `getIfChanged` throw `CacheReadException` on a Redis failure regardless of `unknownRead`; `putIfMatch` and `deleteIfMatch` throw `CacheWriteException` and are not idempotent: when `outcomeUnknown` is `true`, re-read before retrying. Without atomic broadcast, a conflict whose digest is the caller's own value republishes the invalidation, so a replay repairs a lost publish.
 - Unreadable content: newer-format values and sets always throw, key untouched. A value the codec can't decode makes the read throw, and the write only conflicts on it. Content in another wire format (format 0 or 1, e.g. written by another program) throws too and is never treated as no value. Only `Store` has these methods; creating a `Store` fails on a backend without conditional writes.
 - Cost: an unchanged `getIfChanged` reads only the header in Redis (`GETRANGE` + `STRLEN`), so it costs the same whatever the value's size.
-- For a fresh answer without a write (what Redis holds now, such as a revocation check), call `lookupRemote(key)` on a `Store` or `VersionedStore` rather than `getIfChanged(key, null)`: one Redis read, no L2, no lease, no coalescing, returning `Lookup.Known` (`Present` or `Absent`; a tombstone is `Absent`) and throwing `CacheReadException` on a Redis failure regardless of `unknownRead`. Keep `getIfChanged(key, null)` for the read of a read-modify-write, where `putIfMatch` needs the digest. Plain `lookup` may answer from L2, an absent copy included, within `absent-ttl` / `local-max-age`.
+- For a fresh answer without a write (what Redis holds now, such as a revocation check), call `lookupRemote(key)` on a `Store` or `VersionedStore` rather than `getRemoteWithDigest(key)` / `getIfChanged(key, null)`: one Redis read, no L2, no lease, no coalescing, returning `Lookup.Known` (`Present` or `Absent`; a tombstone is `Absent`) and throwing `CacheReadException` on a Redis failure regardless of `unknownRead`. Use `getRemoteWithDigest(key)` for the read of a read-modify-write, where `putIfMatch` needs the digest. Plain `lookup` may answer from L2, an absent copy included, within `absent-ttl` / `local-max-age`.
 
 ## Versioned writers
 
@@ -107,7 +110,7 @@ fun rename(id: String, name: String) {
 - `REQUIRES_NEW` invalidates when it ends; without an active transaction it invalidates immediately. Registrations from another synchronization's `afterCommit` or `afterCompletion` are not lost.
 - Only thread-bound transactions are visible. In a reactive transaction (R2DBC, `@Transactional` suspend functions) it invalidates immediately, before the commit; invalidate after the transaction ends instead.
 - It takes a `Cache` (derived copies only); for a join view, pass the component cache. Authoritative writes are synchronous: make them part of the operation, not an after-commit step.
-- Through the transaction-aware cache manager, `@CacheEvict` is registered like `TransactionalInvalidator` (invalidated after the commit and after a rollback), and `@CachePut` is written after the commit and dropped on rollback (see `spring-cache.md`).
+- Through the transaction-aware cache manager, `@CacheEvict` is registered like `TransactionalInvalidator` (invalidated after the commit and after a rollback), and `@CachePut` is written after the commit, dropped on rollback, and turned into an invalidation when the commit outcome is unknown (see `spring-cache.md`).
 
 ## Writers outside the application
 
@@ -151,7 +154,7 @@ The defaults above are the derived types'. `Store`, `VersionedStore` and `SetSto
 - The window must be below `ttl - ttl-jitter` and below `local-max-age` (with defaults, under 5 minutes), or startup fails.
 - Only caches with a source refresh (`Cache` with a loader, `VersionedCache`); authoritative types and negative entries do not. A failed or skipped refresh only logs; values still expire normally.
 - Refreshes run on a bounded pool (at most 4 threads, queue 1024); overflow counts in `cocache.refresh.rejections`.
-- Turn a declared window off with `cocache.caches.[name].refresh-window: "off"` (quoted: YAML reads a bare `off` as `false`), `@CoCache(refreshWindow = 0)`, or `refreshWindow = off()` in a customizer. A window that a global layer makes too long is turned off for that cache with a warning; one that the declaration or `caches.[name]` makes too long fails startup.
+- Turn a declared window off with `cocache.caches.[name].refresh-window: "off"` (quoting `"off"` is clearer in YAML, though a bare `off` read as `false` is also accepted), `@CoCache(refreshWindow = 0)`, or `refreshWindow = off()` in a customizer. A window that a global layer makes too long is turned off for that cache with a warning; one that the declaration or `caches.[name]` makes too long fails startup.
 
 ## Redis down during a write
 
@@ -159,7 +162,7 @@ The defaults above are the derived types'. `Store`, `VersionedStore` and `SetSto
 - `Cache.put` / `putAll`: the local L2 copy is dropped either way. When the outcome is unknown (timeout, connection dropped mid-reply) and `invalidate-failure` is `retry` (the default), the call does not throw: the value may be in Redis now or later, so CoCache queues a compensating invalidation of those keys on the same retry queue, and they converge to "reload from the source" (a put that lands after the compensating delete lives until its TTL). The log reads `Cache[…] - put […] failed, retrying the invalidation.` A put that definitely did not run (`outcomeUnknown = false`), or any failed put under `invalidate-failure: throw`, throws `CacheWriteException`. Callers cannot rely on an exception to learn that Redis failed.
 - Every other write throws `CacheWriteException` and is never retried: `Store` and `SetStore` writes, conditional and versioned writes, `evict`, `purge`, `Store.delete` / `deleteIfMatch`. A delayed delete of an only copy could remove a value written after the failure, and a retried `DEL` would drop a version.
 - `CacheWriteException.outcomeUnknown`: `false` means the write did not happen (rejected before it was sent, or refused on unreadable content); `true` means it may have run (timeout, dropped connection) and may still run; on an atomic-broadcast backend its late broadcast also drops the writer instance's own stale copy within `local-max-age`. Retrying a thrown `put` on a `Cache` is safe; on a `Store` it is a new last-writer-wins write; replaying `putIfNewer` with the same version is safe; re-read before retrying `putIfMatch` / `deleteIfMatch`.
-- The retry limits come from `RetryPolicy` on the `CacheRuntime`; in Spring Boot declare your own `CacheRuntime` bean to change them.
+- The retry limits come from `RetryPolicy` on the `CacheRuntime`; in Spring Boot declare a `CacheRuntimeBuilderCustomizer` bean to change them (do not replace `cocacheRuntime`, which drops starter wiring).
 
 ## Staleness bounds
 

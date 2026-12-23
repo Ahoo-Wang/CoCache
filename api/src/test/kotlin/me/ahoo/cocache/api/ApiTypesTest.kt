@@ -13,8 +13,11 @@
 
 package me.ahoo.cocache.api
 
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
+import me.ahoo.cocache.api.spi.Digest
+import me.ahoo.cocache.api.spi.Suspending
 import me.ahoo.test.asserts.assert
 import org.junit.jupiter.api.Test
 import java.time.Instant
@@ -106,6 +109,24 @@ class ApiTypesTest {
     fun conditionalDeleteIsAValueType() {
         ConditionalDelete.Conflict(null).assert().isEqualTo(ConditionalDelete.Conflict(null))
         ConditionalDelete.Deleted.toString().assert().isEqualTo("Deleted")
+    }
+
+    /**
+     * `SuspendingStore.getRemoteWithDigest` 的默认方法委托给 `getIfChanged(key, null)`，并在出现不可能的 `Unchanged` 时失败。
+     */
+    @Test
+    fun suspendingStoreDefaultGetRemoteWithDigestDelegatesToGetIfChanged() {
+        val present = ConditionalGet.Present("v", Digest.ofPayload("v".toByteArray()))
+        val view = mockk<SuspendingStore<String, String>> {
+            coEvery { getIfChanged("present", null) } returns present
+            coEvery { getIfChanged("absent", null) } returns ConditionalGet.Absent
+            coEvery { getIfChanged("broken", null) } returns ConditionalGet.Unchanged
+            coEvery { getRemoteWithDigest(any()) } coAnswers { callOriginal() }
+        }
+        Suspending.await { view.getRemoteWithDigest("present") }.assert().isEqualTo(present)
+        Suspending.await { view.getRemoteWithDigest("absent") }.assert().isEqualTo(ConditionalGet.Absent)
+        runCatching { Suspending.await { view.getRemoteWithDigest("broken") } }.exceptionOrNull()
+            .assert().isInstanceOf(IllegalStateException::class.java)
     }
 
     @Test

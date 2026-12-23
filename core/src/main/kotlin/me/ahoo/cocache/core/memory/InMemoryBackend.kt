@@ -43,6 +43,7 @@ import me.ahoo.cocache.api.spi.SetL1Store
 import me.ahoo.cocache.api.spi.Subscription
 import me.ahoo.cocache.api.spi.Token
 import me.ahoo.cocache.api.spi.VersionedL1Store
+import me.ahoo.cocache.core.policy.toPositiveMillis
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -147,7 +148,7 @@ class InMemoryBackend @JvmOverloads constructor(
         }
         val gate = stalled ?: return
         val bound = timeout?.coerceAtMost(commandTimeout) ?: commandTimeout
-        withTimeoutOrNull(bound.toMillis()) { gate.await() }
+        withTimeoutOrNull(bound.toPositiveMillis()) { gate.await() }
             ?: throw IllegalStateException("In-memory L1 command timed out after $bound.", TimeoutException())
     }
 
@@ -326,8 +327,9 @@ class InMemoryBackend @JvmOverloads constructor(
                 return L1Read.Miss(false) to slot
             }
             val held = now() - slot.tokenIssuedAt
-            if (slot.token != null && held <= lease.ttl.toMillis()) {
-                return L1Read.Leased(Duration.ofMillis((lease.ttl.toMillis() - held).coerceAtLeast(0))) to slot
+            val leaseTtlMillis = lease.ttl.toMillis().coerceAtLeast(1)
+            if (slot.token != null && held <= leaseTtlMillis) {
+                return L1Read.Leased(Duration.ofMillis((leaseTtlMillis - held).coerceAtLeast(0))) to slot
             }
             return L1Read.Miss(true) to slot.withToken(lease.token, now())
         }
@@ -353,10 +355,10 @@ class InMemoryBackend @JvmOverloads constructor(
             if (slot.state != State.VALUE || slot.expireAt == FOREVER || slot.digested()) {
                 return false
             }
-            if (slot.expireAt - now() > refresh.window.toMillis()) {
+            if (slot.expireAt - now() > refresh.window.toMillis().coerceAtLeast(1)) {
                 return false
             }
-            return slot.token == null || now() - slot.tokenIssuedAt > refresh.tokenTtl.toMillis()
+            return slot.token == null || now() - slot.tokenIssuedAt > refresh.tokenTtl.toMillis().coerceAtLeast(1)
         }
 
         override suspend fun readAll(

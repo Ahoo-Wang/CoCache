@@ -114,4 +114,18 @@ class JacksonCodecTest {
         String(codec.encode(Derived("1", "x"))).assert().isEqualTo("{\"id\":\"1\"}")
         codec.decode(codec.encode(Derived("1", "x"))).id.assert().isEqualTo("1")
     }
+
+    /**
+     * 预缓存 `ObjectReader`：解码与 `mapper.readerFor(声明类型)` 一致，且独立使用的可空 `JacksonCodec<User?>` 仍保持 #1014 约定。
+     */
+    @Test
+    fun decodesLikeAPreCachedReaderForTheDeclaredType() {
+        val codec = jacksonCodec<List<Animal>>(mapper)
+        val bytes = codec.encode(listOf(Dog("buddy")))
+        val expected = mapper.readerFor(object : TypeReference<List<Animal>>() {}).readValue<List<Animal>>(bytes)
+        codec.decode(bytes).assert().isEqualTo(expected)
+        codec.decode(bytes).assert().isEqualTo(expected)
+        val nullable = jacksonCodec<User?>(mapper)
+        nullable.decode("null".toByteArray()).assert().isNull()
+    }
 }

@@ -61,6 +61,10 @@ internal class SetEngine<K : Any, E : Any>(
     SetStore<K, E> {
 
     private val elementCodec = spec.elementCodec
+    private val members: (LocalEntry<Set<E>>) -> Set<E> = { membersOf(it) }
+    private val allMembers: (Map<K, LocalEntry<Set<E>>>) -> Map<K, Set<E>> = { membersOf(it) }
+    private val lookupAnswer: (LocalEntry<Set<E>>) -> Lookup<Set<E>> = { lookupAnswerOf(it) }
+    private val lookups: (Map<K, LocalEntry<Set<E>>>) -> Map<K, Lookup<Set<E>>> = { lookupsOf(it) }
     private val view = AsyncView()
     private val suspendingView = SuspendingView()
 
@@ -110,6 +114,7 @@ internal class SetEngine<K : Any, E : Any>(
             }
         }
         countLocalHits(hits)
+        repeat(misses.size) { metrics.miss() }
         return misses
     }
 
@@ -124,11 +129,15 @@ internal class SetEngine<K : Any, E : Any>(
     private fun membersOf(resolved: Map<K, LocalEntry<Set<E>>>): Map<K, Set<E>> = valuesOf(resolved, IDENTITY())
 
     /**
-     * 同步变体：L2 命中就地返回；未命中在调用方线程上运行协程核心（[loadEntry]）。
+     * 同步变体：L2 命中就地返回；未命中校验 key、计入未命中并在调用方线程上运行协程核心（[loadEntry]）。
      */
     private fun entryOf(key: K): LocalEntry<Set<E>> {
         val localKey = localKey(key)
-        return localHit(localKey) ?: runSync { loadEntry(storageKeyOfLocal(localKey)) }
+        return localHit(localKey) ?: run {
+            val storageKey = storageKeyOfLocal(localKey)
+            metrics.miss()
+            runSync { loadEntry(storageKey) }
+        }
     }
 
     /**
@@ -137,8 +146,13 @@ internal class SetEngine<K : Any, E : Any>(
      */
     private fun <R> entryOfAsync(key: K, map: (LocalEntry<Set<E>>) -> R): CompletableFuture<R> = Futures.attempt {
         val localKey = localKey(key)
-        val entry = localHit(localKey) ?: return@attempt context.async.runAsync { map(loadEntry(storageKeyOfLocal(localKey))) }
+        val entry = localHit(localKey) ?: return@attempt missOfAsync(storageKeyOfLocal(localKey), map)
         CompletableFuture.completedFuture(map(entry))
+    }
+
+    private fun <R> missOfAsync(storageKey: String, map: (LocalEntry<Set<E>>) -> R): CompletableFuture<R> {
+        metrics.miss()
+        return context.async.runAsync { map(loadEntry(storageKey)) }
     }
 
     /**
@@ -150,8 +164,10 @@ internal class SetEngine<K : Any, E : Any>(
         return map(entry)
     }
 
-    private suspend fun <R> missOfSuspending(storageKey: String, map: (LocalEntry<Set<E>>) -> R): R =
-        context.async.runSuspending { map(loadEntry(storageKey)) }
+    private suspend fun <R> missOfSuspending(storageKey: String, map: (LocalEntry<Set<E>>) -> R): R {
+        metrics.miss()
+        return context.async.runSuspending { map(loadEntry(storageKey)) }
+    }
 
     /**
      * 异步变体的批量读取：全部命中 L2 时返回已完成的 future；否则在运行时作用域中经一次批量读取取得未命中的 key（[loadEntries]）。
@@ -299,10 +315,7 @@ internal class SetEngine<K : Any, E : Any>(
         val entry = when (read) {
             is L1Read.Hit -> onHit(storageKey, read, readAt)
 
-            is L1Read.Miss, is L1Read.Leased -> {
-                metrics.miss()
-                localEntry(null, policy.absentTtl, policy.localMaxAge, since = readAt)
-            }
+            is L1Read.Miss, is L1Read.Leased -> localEntry(null, policy.absentTtl, policy.localMaxAge, since = readAt)
         }
         fillLocal(storageKey, entry, stamp)
         return Loaded(entry, stamp)
@@ -328,7 +341,7 @@ internal class SetEngine<K : Any, E : Any>(
         }
         metrics.remoteHit()
         // 策略永不过期时，读到的集合带剩余寿命说明它是按调用给出寿命写入的（别的实例写入的也算），记下（驱逐检查用）
-        if (observesReadTtl) {
+        if (observesReadTtl && value != null) {
             read.ttl?.let(::recordEntryTtl)
         }
         return localEntry(value, read.ttl, policy.localMaxAge, since = readAt)
@@ -540,19 +553,19 @@ internal class SetEngine<K : Any, E : Any>(
         override val name: String
             get() = this@SetEngine.name
 
-        override fun get(key: K): CompletableFuture<Set<E>?> = entryOfAsync(key) { membersOf(it) }
+        override fun get(key: K): CompletableFuture<Set<E>?> = entryOfAsync<Set<E>?>(key, members)
 
         /**
          * 未命中的 key 经一次 L1 批量读取取得（[loadEntries]），结果按顺序组装。
          */
         override fun getAll(
             keys: Collection<K>
-        ): CompletableFuture<Map<K, Set<E>>> = resolveAllAsync(keys) { membersOf(it) }
+        ): CompletableFuture<Map<K, Set<E>>> = resolveAllAsync(keys, allMembers)
 
-        override fun lookup(key: K): CompletableFuture<Lookup<Set<E>>> = entryOfAsync(key) { lookupAnswerOf(it) }
+        override fun lookup(key: K): CompletableFuture<Lookup<Set<E>>> = entryOfAsync(key, lookupAnswer)
 
         override fun lookupAll(keys: Collection<K>): CompletableFuture<Map<K, Lookup<Set<E>>>> =
-            resolveAllAsync(keys) { lookupsOf(it) }
+            resolveAllAsync(keys, lookups)
 
         override fun put(key: K, value: Set<E>): CompletableFuture<Void?> = runAsyncCommand {
             putWithTtl(key, value, policy.valueTtl())
@@ -594,22 +607,22 @@ internal class SetEngine<K : Any, E : Any>(
 
         override suspend fun get(key: K): Set<E> {
             LoadingKeys.check(coroutineContext, this@SetEngine, name, key)
-            return entryOfSuspending(key) { membersOf(it) }
+            return entryOfSuspending(key, members)
         }
 
         override suspend fun getAll(keys: Collection<K>): Map<K, Set<E>> {
             LoadingKeys.checkAll(coroutineContext, this@SetEngine, name, keys)
-            return resolveAllSuspending(keys) { membersOf(it) }
+            return resolveAllSuspending(keys, allMembers)
         }
 
         override suspend fun lookup(key: K): Lookup<Set<E>> {
             LoadingKeys.check(coroutineContext, this@SetEngine, name, key)
-            return entryOfSuspending(key) { lookupAnswerOf(it) }
+            return entryOfSuspending(key, lookupAnswer)
         }
 
         override suspend fun lookupAll(keys: Collection<K>): Map<K, Lookup<Set<E>>> {
             LoadingKeys.checkAll(coroutineContext, this@SetEngine, name, keys)
-            return resolveAllSuspending(keys) { lookupsOf(it) }
+            return resolveAllSuspending(keys, lookups)
         }
 
         override suspend fun put(key: K, value: Set<E>) =

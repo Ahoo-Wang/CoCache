@@ -75,7 +75,7 @@ The L2 hit counter is **off by default**. Counting adds an atomic increment to e
 | `cocache.invalidation.retries` | counter | Retry attempts of failed invalidations |
 | `cocache.invalidations.dropped` | counter | Invalidations given up after all retries, on a full retry queue, or at shutdown. L1 still holds the old value. |
 | `cocache.invalidations.received` | counter | Invalidation messages from other instances or external writers (one per message, which may carry many keys), counted once the message has taken effect: when the count rises, the local copies of its keys are already evicted |
-| `cocache.resets` | counter | Times this cache cleared its whole L2 because messages may have been lost: each confirmed (re)subscription, including the first one at startup and a cache's own subscription to a channel this instance already subscribes to, each failed heartbeat, each unreadable frame on its channel, and in `sharded` mode each subscription lost to a slot migration (and every heartbeat until it is confirmed again) |
+| `cocache.resets` | counter | Times this cache cleared its whole L2 because messages may have been lost: each confirmed (re)subscription, including the first one at startup and a cache's own subscription to a channel this instance already subscribes to, each failed heartbeat, each unreadable frame on its channel, each subscription lost to a slot migration in `sharded` mode, and every heartbeat while the channel's subscription isn't confirmed |
 | `cocache.ttl.clamped` | counter | Per-call lifetimes (`ttlOf` results, the `ttl` of `put(key, value, ttl)` and `putAll(entries, ttl)`) longer than `cocache.overrides.cache.ttl`, written with that override instead. The first one per cache logs a warning. See [what each layer may set](../guide/configuration.md#field-layers). |
 | `cocache.local.size` | gauge | Entries in this instance's L2 (estimated) |
 
@@ -132,7 +132,7 @@ The starter registers the health contributor `cocache` (bean `cocacheHealthIndic
 
 | Status | When |
 |--------|------|
-| `DOWN` | The last heartbeat of the Redis subscription connection failed. Invalidations from other instances may be missed, and this instance's L2 has been cleared. L1 may still work. |
+| `DOWN` | The last heartbeat of the Redis subscription connection failed, or a channel's subscription isn't confirmed (`Unconfirmed subscriptions: …`). Invalidations from other instances may be missed, and L2 has been cleared: of every cache after a failed heartbeat, of the caches on the unconfirmed channels otherwise. L1 may still work. |
 | `UP` | Otherwise, including while invalidations are being retried and while a command connection fails its heartbeat |
 
 `GET /actuator/health/cocache` (with `management.endpoint.health.show-details` allowing details):
@@ -337,7 +337,8 @@ Loggers live under `me.ahoo.cocache`. Lines worth an alert or a dashboard:
 | `WARN` | `Command connection[…] - cannot force reconnect, rely on TCP keepalive.` | CoCache couldn't drop the failed command connection, so it relies on TCP keepalive |
 | `WARN` | `Invalidation channel[…] unsubscribed by server (slot migration) - reset subscribers and resubscribe.` | `sharded` mode, slot moved. Normal during resharding. |
 | `WARN` | `Invalidation channel[…] - subscribed on […] but slot is owned by […] - reset subscribers and resubscribe.` | `sharded` mode, failover detected by the heartbeat |
-| `WARN` | `Invalidation channel[…] - resubscribe failed, retry on next heartbeat.` | Resubscription will be retried |
+| `WARN` | `Invalidation channel[…] - resubscribe failed, retry on next heartbeat: …` | Redis or Lettuce refused the resubscription, for the reason at the end of the line. It will be retried |
+| `WARN` | `Invalidation channels[…] - subscribed on a connection this node does not watch, the client's topology view may be outdated - reset subscribers and resubscribe.` | `sharded` mode, a slot moved to a node or address that the client's topology view doesn't have yet. Invalidations still arrive, but every heartbeat clears the L2 copies of these channels. Stops after the next topology refresh. If it doesn't, enable topology refresh on the `RedisClusterClient` you pass in. |
 | `WARN` | `Invalidation channel[…] - subscribe acknowledgement not received in …` | Redis didn't confirm a subscription within `command-timeout` |
 | `WARN` | `Unreadable invalidation frame on channel[…] - reset subscribers.` | A frame this version can't read reached a CoCache channel: someone publishes non-CoCache messages there, or a newer CoCache sends a frame type this one doesn't know. Every cache on the channel clears its L2, so the cost is reloads. See [external invalidation](./troubleshooting.md#external-invalidation). |
 | `WARN` | `Cache[…] - key[…] - remote … failed, degrading.` | A Redis read, fill, release, or reclaim failed. The read was served from the source. |

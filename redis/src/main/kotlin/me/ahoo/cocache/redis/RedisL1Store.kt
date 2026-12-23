@@ -153,9 +153,17 @@ internal class RedisL1Store(
 
     /**
      * 结果未知时尽力释放令牌：被取消、没有写出的 fill 否则留下 lease 到 `lease.ttl`；fill 已执行时令牌不匹配，释放什么也不做。
+     * 发出时同步失败（`dispatch` 抛出，命令没有写出）按确定未执行报告（[L1RejectedException]），与 [write] 一致。
      */
+    @Suppress("TooGenericExceptionCaught")
     override suspend fun fill(fill: Fill): L1Fill {
-        val command = fillCommand(fill)
+        refuseIfReadOnly("fill")
+        val args = fillArgs(fill)
+        val command = try {
+            connections.evalAsync<List<Any?>>(RedisScripts.FILL, listOf(fill.key.bytes()), args)
+        } catch (e: RuntimeException) {
+            throw e as? L1RejectedException ?: L1RejectedException(e.message ?: e.javaClass.name, e)
+        }
         return releasingOnFailure(fill.key, fill.token) { RedisScripts.decodeFill(connections.awaitCommand(command)) }
     }
 
@@ -173,7 +181,10 @@ internal class RedisL1Store(
         if (fills.isEmpty()) {
             return emptyList()
         }
-        val sent = sendAll(fills.size, null) { fillCommand(fills[it]) }
+        val sent = sendAll(fills.size, null) {
+            val fill = fills[it]
+            connections.evalAsync<List<Any?>>(RedisScripts.FILL, listOf(fill.key.bytes()), fillArgs(fill))
+        }
         val filled = ArrayList<L1Fill>(fills.size)
         // 解码失败同样是失败：命令已执行，不是确定未执行
         val failures = sent.outcomes.mapIndexed { index, outcome ->
@@ -194,8 +205,7 @@ internal class RedisL1Store(
      * 只有带版本的填充可能广播（版本规则，见 [RedisScripts.FILL]）：帧的来源是令牌的节点（令牌由引擎签发），只含这个 key；
      * 其余填充的频道与帧为空串。
      */
-    private fun fillCommand(fill: Fill): CompletableFuture<List<Any?>> {
-        refuseIfReadOnly("fill")
+    private fun fillArgs(fill: Fill): List<ByteArray> {
         val args = ArrayList<ByteArray>()
         args.add(fill.token.toBytes())
         // 填充的版本（墓碑的版本只能经 Fill.version 传递）
@@ -209,7 +219,7 @@ internal class RedisL1Store(
             args.add(EMPTY)
         }
         addPayload(args, fill.envelope)
-        return connections.evalAsync(RedisScripts.FILL, listOf(fill.key.bytes()), args)
+        return args
     }
 
     /**

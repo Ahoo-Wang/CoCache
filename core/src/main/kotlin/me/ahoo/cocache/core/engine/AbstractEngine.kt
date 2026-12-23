@@ -56,6 +56,7 @@ import me.ahoo.cocache.core.internal.runsInline
 import me.ahoo.cocache.core.internal.uncancellable
 import me.ahoo.cocache.core.policy.CachePolicy
 import me.ahoo.cocache.core.policy.UnknownReadMode
+import me.ahoo.cocache.core.policy.toPositiveMillis
 import me.ahoo.cocache.core.proxy.CacheProxies
 import java.time.Duration
 import java.time.Instant
@@ -375,6 +376,23 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
     protected open fun keptCopy(current: LocalEntry<V>, entry: LocalEntry<V>): LocalEntry<V>? = null
 
     /**
+     * 本缓存是否有声明的数据源以支持提前刷新：没有数据源的缓存（`Store`、`SetStore`、外部来源的 `Cache`）从不运行提前刷新，
+     * 因此不设刷新点、也不计入 `refreshSkipped`。
+     */
+    protected open val supportsRefreshAhead: Boolean
+        get() = false
+
+    /**
+     * 不写入 L2 的临时结果（如版本前进或结果未知的填充，[CoherentEngine.completeLoad]）：只算到期时刻供 `lookup` 返回，
+     * 不设刷新点、不计入 `refreshSkipped`。
+     */
+    protected fun transientEntry(value: V?, ttl: Duration?, maxAge: Duration, since: Long): LocalEntry<V> {
+        val remoteExpiresAt = ttl?.let { since + it.toPositiveMillis() } ?: FOREVER
+        val expiresAt = minOf(remoteExpiresAt, since + maxAge.toPositiveMillis())
+        return LocalEntry(value, expiresAt)
+    }
+
+    /**
      * L2 副本：到期时间不晚于 L1 剩余寿命，也不晚于 [maxAge]，两者都从 [since] 算起（#877）。
      *
      * [ttl] 是 L1 报告（读取）或接受（写回）的相对寿命，L1 从它执行命令的那一刻开始计时；[since] 取在发出这条命令之前，
@@ -408,11 +426,19 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
     ): LocalEntry<V> {
         val now = clock.nowMillis()
         val base = if (since == NOW) now else since
-        val remoteExpiresAt = ttl?.let { base + it.toMillis() } ?: FOREVER
-        val expiresAt = minOf(remoteExpiresAt, base + maxAge.toMillis())
+        val remoteExpiresAt = ttl?.let { base + it.toPositiveMillis() } ?: FOREVER
+        val expiresAt = minOf(remoteExpiresAt, base + maxAge.toPositiveMillis())
         // 带版本的墓碑（Versioned(null, v)）在引擎中非 null，但对用户是不存在（shownValueOf 为 null），不参与提前刷新
         val present = value != null && shownValueOf(value) != null
-        val refreshAt = if (present && refreshable) refreshAtOf(now, remoteExpiresAt, backoff) else FOREVER
+        val refreshAt = if (supportsRefreshAhead && present && refreshable) {
+            refreshAtOf(
+                now,
+                remoteExpiresAt,
+                backoff
+            )
+        } else {
+            FOREVER
+        }
         if (refreshAt == FOREVER && backoff == 0L && refreshesAhead(present, remoteExpiresAt, expiresAt > now)) {
             metrics.refreshSkipped()
         }
@@ -420,17 +446,17 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
     }
 
     /**
-     * 提前刷新本该覆盖这个副本：有值、有限寿命、缓存设了刷新窗口，且副本会写入 L2（[live]：读完时还没有到期）。
+     * 提前刷新本该覆盖这个副本：缓存有数据源、设了刷新窗口、有值、有限寿命，且副本会写入 L2（[live]：读完时还没有到期）。
      */
     private fun refreshesAhead(present: Boolean, remoteExpiresAt: Long, live: Boolean): Boolean =
-        live && present && remoteExpiresAt != FOREVER && policy.refreshWindow != null
+        live && present && remoteExpiresAt != FOREVER && supportsRefreshAhead && policy.refreshWindow != null
 
     private fun refreshAtOf(now: Long, remoteExpiresAt: Long, backoff: Long): Long {
         val window = policy.refreshWindow
         if (window == null || remoteExpiresAt == FOREVER) {
             return FOREVER
         }
-        val refreshAt = remoteExpiresAt - window.toMillis()
+        val refreshAt = remoteExpiresAt - window.toPositiveMillis()
         if (refreshAt > now) {
             return refreshAt
         }
@@ -784,7 +810,7 @@ internal abstract class AbstractEngine<K : Any, V : Any>(
             return
         }
         val now = clock.nowMillis()
-        val until = now + policy.localMaxAge.toMillis()
+        val until = now + policy.localMaxAge.toPositiveMillis()
         storageKeys.forEach { ownFrames.merge(localKeyOf(it), until, ::maxOf) }
         if (ownFrames.size > MAX_OWN_FRAMES) {
             ownFrames.entries.removeIf { it.value <= now }

@@ -55,17 +55,17 @@ internal class ExecutionMode private constructor(val inline: Boolean) : Abstract
 internal suspend fun runsInline(): Boolean = coroutineContext[ExecutionMode]?.inline ?: false
 
 /**
- * 同步变体调用用户代码（数据源、回源观测）之前的检查（RFC 0005 §4.3）：调用方线程已被中断时不再调用，持有令牌的步骤据此释放令牌。
- * - `runBlocking` 已处理中断、取消了协程：在这里以取消结束；
- * - 中断落在两个挂起点之间，`runBlocking` 还没有处理它（中断标志仍置位）：抛出 [InterruptedException]，保留中断标志。
- *
- * 异步变体不检查：它的协程只在运行时关闭时被取消，关闭之后的规则不变（§5.6）。
+ * 调用用户代码（数据源、回源观测）之前的取消与中断检查（RFC 0005 §4.3）：协程已取消或同步变体的调用方线程已被中断时
+ * 不再调用，持有令牌的步骤据此释放令牌。
+ * - 协程已被取消（运行时关闭取消作用域、同步变体的 `runBlocking` 已处理中断、绕过 SingleFlight 的挂起调用方被取消）：
+ *   在这里以 `CancellationException` 结束；
+ * - 同步变体中中断落在两个挂起点之间，`runBlocking` 还没有处理它（中断标志仍置位）：抛出 [InterruptedException]，保留中断标志。
  */
 internal suspend fun ensureNotInterrupted() {
+    coroutineContext.ensureActive()
     if (!runsInline()) {
         return
     }
-    coroutineContext.ensureActive()
     if (Thread.currentThread().isInterrupted) {
         throw InterruptedException("Interrupted before calling the source.")
     }

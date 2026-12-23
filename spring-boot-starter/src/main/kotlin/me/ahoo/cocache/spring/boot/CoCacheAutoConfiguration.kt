@@ -29,6 +29,7 @@ import org.springframework.beans.factory.ListableBeanFactory
 import org.springframework.beans.factory.ObjectProvider
 import org.springframework.beans.factory.SmartInitializingSingleton
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor
+import org.springframework.beans.factory.config.BeanPostProcessor
 import org.springframework.beans.factory.config.ConfigurableBeanFactory
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory
 import org.springframework.boot.LazyInitializationExcludeFilter
@@ -38,6 +39,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnClass
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty
 import org.springframework.boot.context.properties.EnableConfigurationProperties
+import org.springframework.boot.context.properties.bind.Binder
 import org.springframework.boot.data.redis.autoconfigure.DataRedisConnectionDetails
 import org.springframework.boot.data.redis.autoconfigure.DataRedisProperties
 import org.springframework.context.annotation.Bean
@@ -141,7 +143,9 @@ class CoCacheAutoConfiguration {
         customizers: ObjectProvider<CacheRuntimeBuilderCustomizer>,
     ): CacheRuntime {
         val builder = CacheRuntime.builder().backend(backend)
-            .recordLocalHits(environment.getProperty(LOCAL_HITS_PROPERTY, Boolean::class.java, false))
+            .recordLocalHits(
+                Binder.get(environment).bind(LOCAL_HITS_PROPERTY, Boolean::class.java).orElse(false) == true
+            )
         clock.ifUnique?.let { builder.clock(it) }
         loadObserver.ifUnique?.let { builder.loadObserver(it) }
         fillObserver.ifUnique?.let { builder.fillObserver(it) }
@@ -236,9 +240,7 @@ class CoCacheAutoConfiguration {
         runtime,
         properties.redis.storeEvictionCheck,
         properties.redis.assumeMaxmemoryPolicy,
-        properties.redis.storeEvictionCheckInterval?.let {
-            ConfigValues.positiveDuration("${CoCacheProperties.PREFIX}.redis.store-eviction-check-interval", it)
-        },
+        properties.redis.storeEvictionCheckIntervalDuration,
     ) { StoreEvictionCheck.declaredStores(runtime, beanFactory) }
 
     /**
@@ -268,6 +270,16 @@ class CoCacheAutoConfiguration {
         @ConditionalOnMissingBean(FillObserver::class)
         fun cocacheFillObserver(modes: TransactionalFillModes): FillObserver =
             TransactionalFillObserver({ modes.invalidateFillsOnRollback(it) }, { modes.fillInTransaction(it) })
+
+        companion object {
+            /**
+             * 有多个事务管理器时，让事务内的登记认得出嵌套在另一个事务管理器的写事务中的事务（[TransactionNestingRegistrar]）。
+             * 静态：bean 后处理器在其它 bean 之前创建，不能为此提前创建配置类。
+             */
+            @Bean
+            @JvmStatic
+            fun cocacheTransactionNestingRegistrar(): BeanPostProcessor = TransactionNestingRegistrar()
+        }
     }
 
     companion object {

@@ -112,12 +112,13 @@ public void rename(String id, String name) {
 - 回滚时同样失效已登记的 key。loader 在你的线程上执行并参与事务，写入之后的读取可能已经把未提交的行放进 Redis，所有实例在 `ttl` 内都会读到它。多余的失效无害。事务内的加载即使没有登记，回滚时同样失效；已登记的 key 在事务的其余部分私有加载。见 [Spring Cache](./spring-cache.md#transactional-loads)。
 - 回滚到 savepoint 时（`NESTED` 事务），立即失效到目前为止登记的全部 key，事务结束时再失效一次。事务加载过的全部 key 同样如此，即使事务之后提交：Spring 在回滚数据库之前调用 `savepointRollback` 回调，回调中读取缓存可能加载到即将回滚的行。Spring 不把这次回滚报告给 `afterCompletion`，否则嵌套段内加载的未提交行会在外层事务结束之前对所有实例（包括外层事务自己）可见。
 - `REQUIRES_NEW` 的内层事务在它自己结束时失效。
+- 有多个事务管理器（如多数据源）、一个事务在另一个事务管理器的读写事务中开始时，内层登记的失效在内层结束时执行一次，在外层结束之后再执行一次：外层未提交的数据对内层的 loader 可见，只在内层提交之后失效仍然太早。内层的 `@CachePut` 不写入，改为在这两个时刻失效它的 key：它的值可能来自外层未提交的数据。starter 自动处理同一个应用上下文中的全部事务管理器；不用 starter 时，给每个事务管理器登记监听器：`tm.addListener(TransactionNestingListener(tm))`。
 - 迟到的登记不会丢失。在其它同步的 `afterCommit` 中登记的失效立即执行；如果它是这个事务的第一次登记，则在 `afterCompletion` 中执行。立即执行的失效失败时抛给调用方（这里是那个同步）；Spring Cache 的失效则交给 [`CacheErrorHandler`](./spring-cache.md#after-commit-failures)。在 `afterCompletion` 中（例如 `@TransactionalEventListener(AFTER_COMMIT)`）登记时立即失效。
 - 一个缓存失败不影响其余缓存：全部失效之后，抛出第一个异常，其余作为它的 suppressed（只在 [`invalidate-failure: throw`](#redis-down) 时）。回滚之后的失败由 Spring 记录日志，不抛出。
 - 没有活动事务时立即失效。
 - 它只看得到线程绑定的事务（`PlatformTransactionManager`，如 JDBC、JPA）。在响应式事务中（`ReactiveTransactionManager`，如 R2DBC，包括 `@Transactional` 挂起函数），它立即失效，也就是在提交之前。这种情况请在事务结束之后、事务边界之外失效。
 
-CoCache 缓存上的 `@CacheEvict` 与 `@CachePut` 同样推迟到提交之后，但回滚时不执行；`@CacheEvict(beforeInvocation = true)` 立即失效，事务结束时再失效一次。见 [Spring Cache](./spring-cache.md#transactions)。
+CoCache 缓存上的 `@CacheEvict` 与 `@CachePut` 同样推迟到提交之后；回滚时 `@CacheEvict` 照样失效，`@CachePut` 被丢弃；提交结果未知时两者都失效；`@CacheEvict(beforeInvocation = true)` 立即失效，事务结束时再失效一次。见 [Spring Cache](./spring-cache.md#transactions)。
 
 ## 应用之外的写入方 {#external-writers}
 
@@ -240,4 +241,4 @@ cocache:
 
 **`Store.put`** 与 **`putAll`**，以及 `SetStore` 的写入 `add`、`remove`、`put`、`clear`，总是抛出 `CacheWriteException`。结果未知时，重试 `Store.put` 是一次新的后写者胜的写入；重试 `add` 或 `remove` 是安全的。
 
-重试队列的上限来自 `CacheRuntime` 上的 `RetryPolicy`。在 Spring Boot 中修改它，需要声明自己的 `CacheRuntime` bean（见[配置参考](./configuration.md#beyond-properties)）。在健康检查详情（`pendingInvalidations`）和[可观测性](../operations/observability.md)中观察这个队列。
+重试队列的上限来自 `CacheRuntime` 上的 `RetryPolicy`。在 Spring Boot 中修改它，声明一个 `CacheRuntimeBuilderCustomizer` bean（见[配置参考](./configuration.md#customizers)）。在健康检查详情（`pendingInvalidations`）和[可观测性](../operations/observability.md)中观察这个队列。

@@ -136,7 +136,9 @@ class RedisReconnectTest {
     fun shardedChannelPingsClusterNodesConcurrently() {
         val pings = CopyOnWriteArrayList<Int>()
         val nodeRequests = CopyOnWriteArrayList<Int>()
+        val nodeListeners = NodeListeners()
         fun nodeConnection(port: Int) = stub<StatefulRedisPubSubConnection<ByteArray, ByteArray>>(
+            "addListener" to { args -> nodeListeners.add(port, args[0]) },
             "async" to {
                 stub<RedisPubSubAsyncCommands<ByteArray, ByteArray>>(
                     "ping" to {
@@ -146,6 +148,8 @@ class RedisReconnectTest {
                 )
             },
         )
+        // 同 Lettuce：每个节点一条缓存的连接
+        val nodeConnections = HashMap<Int, StatefulRedisPubSubConnection<ByteArray, ByteArray>>()
         val half = SlotHash.SLOT_COUNT / 2
         val partitions = Partitions().apply {
             add(clusterNode("a", 7000, (0 until half).toList(), RedisClusterNode.NodeFlag.UPSTREAM))
@@ -157,13 +161,13 @@ class RedisReconnectTest {
         )
         val pubSub = stub<StatefulRedisClusterPubSubConnection<ByteArray, ByteArray>>(
             "setNodeMessagePropagation" to { null },
-            "addListener" to { null },
+            "addListener" to { args -> nodeListeners.addCluster(args[0]) },
             "async" to { async },
             "getPartitions" to { partitions },
             "getConnectionAsync" to { args ->
                 val port = args[1] as Int
                 nodeRequests.add(port)
-                CompletableFuture.completedFuture(nodeConnection(port))
+                CompletableFuture.completedFuture(nodeConnections.getOrPut(port) { nodeConnection(port) })
             },
         )
         val connections = connectionsOf(pubSub)
@@ -179,6 +183,7 @@ class RedisReconnectTest {
             channel.subscribe(Keyspace("cocache:", high), RecordingListener())
             // 订阅先取得所属主节点的节点连接（Lettuce 7.8 在拒绝断线命令时拒绝发往仍在建立的连接的命令）
             nodeRequests.assert().containsExactly(7000, 7001)
+            listOf(low, high).forEach { nodeListeners.confirmByOwner(partitions, Keyspace("cocache:", it)) }
             nodeRequests.clear()
             val failure = runCatching { channel.ping() }.exceptionOrNull()
             // 两个节点的 PING 都在等待之前发出

@@ -15,7 +15,7 @@ pnpm fix:mermaid     # auto-fixes common Mermaid syntax issues
 ## Structure
 
 ```
-guide/          for users: index (why CoCache), quick-start, concepts, caches, freshness, join-cache, spring-cache, testing, native (Spring AOT / GraalVM), configuration (reference), changelog
+guide/          for users: index (why CoCache), quick-start, concepts, caches, cache, versioned-cache, store, versioned-store, set-store, async, coroutines, freshness, join-cache, spring-cache, testing, native (Spring AOT / GraalVM), configuration (reference), upgrade, changelog
 operations/     for operators: index (deployment), observability (metrics, health, endpoint, logs), troubleshooting (runbooks, external invalidation)
 architecture/   for integrators: index (goals, modules, runtime, wire format, wiring), consistency, extending (backend SPI + TCK)
 zh/             one-to-one Chinese mirror of the above
@@ -28,7 +28,7 @@ The wiki explains **how to use** CoCache and **why it behaves** as it does. Othe
 
 | Fact | Single source |
 |------|---------------|
-| Design invariants (normative) | `docs/architecture.md`, `docs/rfc/0003-target-architecture.md` |
+| Design invariants (normative) | `docs/architecture.md`, `docs/rfc/0005-v8-target-architecture.md` (and `docs/rfc/0003-target-architecture.md`) |
 | Contribution workflow, quality gates, release process | `CONTRIBUTING.md` |
 | Build, test, and code-style rules for agents | root `AGENTS.md` |
 | API details | KDoc in the source |

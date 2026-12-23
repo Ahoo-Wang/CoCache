@@ -192,24 +192,26 @@ class CoCacheObservabilityTest {
 
     @Test
     fun localHitsAreCountedWhenEnabled() {
-        runner.withPropertyValues("cocache.metrics.local-hits=true").run { context ->
-            val registry = SimpleMeterRegistry()
-            context.getBean(CoCacheMeterBinder::class.java).bindTo(registry)
-            val endpoint = context.getBean(CoCacheEndpoint::class.java)
+        listOf("cocache.metrics.local-hits=true", "cocache.metrics.localHits=true").forEach { property ->
+            runner.withPropertyValues(property).run { context ->
+                val registry = SimpleMeterRegistry()
+                context.getBean(CoCacheMeterBinder::class.java).bindTo(registry)
+                val endpoint = context.getBean(CoCacheEndpoint::class.java)
 
-            @Suppress("UNCHECKED_CAST")
-            val user = context.getBean("user") as Cache<String, String>
-            user["1"].assert().isEqualTo("user-1")
-            user["1"].assert().isEqualTo("user-1")
-            user["1"].assert().isEqualTo("user-1")
+                @Suppress("UNCHECKED_CAST")
+                val user = context.getBean("user") as Cache<String, String>
+                user["1"].assert().isEqualTo("user-1")
+                user["1"].assert().isEqualTo("user-1")
+                user["1"].assert().isEqualTo("user-1")
 
-            val l2Hits = registry.get("cocache.hits").tag(CoCacheMeterBinder.TAG_CACHE, "user")
-                .tag(CoCacheMeterBinder.TAG_LEVEL, "l2").functionCounter()
-            l2Hits.count().assert().isEqualTo(2.0)
-            registry.count("cocache.misses", "user").assert().isEqualTo(1.0)
-            val report = requireNotNull(endpoint.cache("user"))
-            report.metrics[LOCAL_HITS].assert().isEqualTo(2L)
-            report.metrics.keys.assert().containsExactlyElementsOf(CacheCounters.ALL.map { it.key })
+                val l2Hits = registry.get("cocache.hits").tag(CoCacheMeterBinder.TAG_CACHE, "user")
+                    .tag(CoCacheMeterBinder.TAG_LEVEL, "l2").functionCounter()
+                l2Hits.count().assert().isEqualTo(2.0)
+                registry.count("cocache.misses", "user").assert().isEqualTo(1.0)
+                val report = requireNotNull(endpoint.cache("user"))
+                report.metrics[LOCAL_HITS].assert().isEqualTo(2L)
+                report.metrics.keys.assert().containsExactlyElementsOf(CacheCounters.ALL.map { it.key })
+            }
         }
     }
 

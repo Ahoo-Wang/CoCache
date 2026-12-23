@@ -62,7 +62,7 @@ internal class InvalidationRetrier(
     )
 
     private fun schedule(task: Task, attempt: Int): Boolean {
-        val delay = policy.backoff(attempt).toMillis()
+        val delay = policy.backoff(attempt).toMillis().coerceAtLeast(1L)
         scheduled.add(task)
         if (closed.get()) {
             return cancelScheduled(task)

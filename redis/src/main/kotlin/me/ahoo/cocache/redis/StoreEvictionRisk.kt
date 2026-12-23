@@ -157,7 +157,8 @@ object StoreEvictionRisk {
             return NotApplicable
         }
         val caches = stores.keys.toSortedSet()
-        val read = policies()?.takeIf { it.isNotEmpty() } ?: assumedPolicy?.let { mapOf(ASSUMED to it) }
+        val read = policies()?.takeIf { it.isNotEmpty() && it.values.all { policy -> policy.isNotBlank() } }
+            ?: assumedPolicy?.let { mapOf(ASSUMED to it) }
             ?: return Risk(
                 Kind.UNREADABLE_POLICY,
                 caches,

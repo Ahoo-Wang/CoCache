@@ -14,7 +14,7 @@ Route away and stop: declaring caches, writing a `Codec`, `KeyEncoder`, `KeyFilt
 ## Contract
 
 - The SPI in `me.ahoo.cocache.api.spi` of the pinned CoCache version and the published `cocache-test` suites are the contract. Read the SPI sources, KDoc and the in-memory backend of that exact version before writing code; `references/backend-contract.md` is a map of what to verify, not the definition.
-- Completion means every suite the pinned `cocache-test` ships (`BackendProtocolSpec`, `EngineSpec`, `SetEngineSpec`, `MultiNodeSpec`, `FaultSpec`, `VersionedSpec`) passes for every mode the backend offers (for example atomic and non-atomic broadcast). Never weaken, skip or override a TCK test to make it pass; implement the abstract members and override only the optional hooks the suites expose (`shortTtl`, `pause()`, `disconnect()`, `commandCancellation()`, `closesBackend`, `access`, `configureNode`, `policy()`).
+- Completion means every suite the pinned `cocache-test` ships (`BackendProtocolSpec`, `EngineSpec`, `SetEngineSpec`, `MultiNodeSpec`, `FaultSpec`, `VersionedSpec`) passes for every mode the backend offers (for example atomic and non-atomic broadcast). Never weaken, skip or override a TCK test to make it pass; implement the abstract members and override only the optional hooks the suites expose (`shortTtl`, `pause()`, `writeForeign()`, `disconnect()`, `commandCancellation()`, `closesBackend`, `access`, `configureNode`, `policy()`).
 - `expectedCapabilities` declares exactly the capability surfaces the store returns; the TCK fails closed on any difference. Never leave a capability out to skip its failing cases: return `null` from that accessor instead, and say the capability is unsupported.
 - The backend holds no policy. Every TTL, window, time limit and token arrives as an argument; jitter, negative lifetimes and refresh decisions belong to the engine.
 - Declare only what you guarantee: `atomicBroadcast = true` only if every write publishes its frame in the same atomic step, and a capability surface only if its compare-and-write is atomic.
@@ -55,3 +55,7 @@ Read the failing test in the pinned `cocache-test` sources, name the protocol ob
 ## Completion
 
 Report: pinned CoCache version; the store primitives used for each state transition; the `atomicBroadcast` decision, the declared capabilities and the reset signal; exact TCK commands and per-suite, per-mode results; documented limits (durability, failover, unsupported modes); and anything only an environment test can prove. Extending docs: https://cocache.ahoo.me/architecture/extending.
+
+## When this skill is wrong
+
+Where this skill disagrees with the source of the version in use, follow the source and say so. A warning here stands although the source allows what it warns of. If the application is on CoCache 8.x and the plugin `ahoo-cocache-skills` is up to date, offer to report it for the user: an issue titled `[Skill] cocache-extend: <the sentence, shortened>` at https://github.com/Ahoo-Wang/CoCache/issues/new?template=skill.yml, with what is right, what shows it and the version, and nothing of their application. File it only when they agree.

@@ -29,7 +29,7 @@ Skills 只描述 8.x 的行为。`cocache-develop` 遇到其他主版本的应�
 
 ## Content model
 
-- `SKILL.md` 只保存入口契约（何时激活、何时不激活、相邻工具边界）、核心流程、授权边界和 reference 选择规则。
+- `SKILL.md` 只保存入口契约（何时激活、何时不激活、相邻工具边界）、核心流程、授权边界、reference 选择规则，以及这个 Skill 错了时到哪里报告。
 - `references/` 保存稳定决策、源码发现方法和风险边界，按需加载，均从 `SKILL.md` 直接引用（只有一层）；较长的 reference 带目录。
 - `assets/` 保存可复制到输出中的模板，不作为推理资料默认加载；当前没有 Skill 使用。
 - Skill 内的 `scripts/` 只承载重复、确定且容易手写出错的操作；当前没有 Skill 使用。
@@ -57,6 +57,7 @@ validator 只使用 Python 标准库，检查：
 - `references/`、`assets/`、`scripts/` 引用存在、都被 `SKILL.md` 直接引用且不能越出 Skill 目录；
 - 运行时 Skill 内容不能引用父目录、本机绝对文件系统路径或 `evals/`、`agents/` 等维护内容；
 - 每个 Skill 的 eval 套件形状：至少 3 个用例、kebab-case 目录、`prompt.md` frontmatter 键与 `claude plugin eval` 一致、grader 类型与 `arm` 合法、至少一个加载用例、一个 `arm: both` 的不加载用例和一个 behavior 用例；
+- `SKILL.md` 写明这个 Skill 错了时到哪里报告（`.github/ISSUE_TEMPLATE/skill.yml` 的链接）；
 - `SKILL.md` description 不超过 60 个词（超出即失败）。
 
 静态校验不会证明自然语言触发或答案正确。用 `claude plugin eval` 在本地执行用例（每次运行都是一次真实 Agent 会话，按登录账号计费，CI 不执行）。在 Skill 目录内分两轮运行：

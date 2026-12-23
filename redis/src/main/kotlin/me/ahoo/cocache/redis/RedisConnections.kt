@@ -474,7 +474,8 @@ internal class RedisConnections(
 
     /**
      * 各主节点的 `maxmemory-policy`（`INFO memory` 的 `maxmemory_policy` 字段），键为 `host:port`。
-     * 托管 Redis 通常禁用或改名 `CONFIG`，但允许 `INFO`。`INFO` 被禁用、改名或无权限时抛出。
+     * 集群中并发向各主节点发出 `INFO memory` 并一起等待（至多一个 `commandTimeout`）。
+     * 托管 Redis 通常禁用或改名 `CONFIG`，但允许 `INFO`。`INFO` 被禁用、改名、无权限或字段为空时抛出。
      */
     fun maxmemoryPolicies(): Map<String, String> {
         val connection = connection
@@ -483,11 +484,32 @@ internal class RedisConnections(
             if (upstreams.isEmpty()) {
                 throw RedisException("Redis Cluster has no upstream nodes to read maxmemory-policy from.")
             }
-            return upstreams.associate { node ->
-                val commands = connection.getConnection(node.uri.host, node.uri.port).async()
-                val info = join(commands.info(MEMORY_SECTION).toCompletableFuture())
-                "${node.uri.host}:${node.uri.port}" to maxmemoryPolicyOf(info)
+            val names = upstreams.map { "${it.uri.host}:${it.uri.port}" }
+            val futures = upstreams.map { node ->
+                connection.getConnectionAsync(node.uri.host, node.uri.port)
+                    .thenCompose { it.async().info(MEMORY_SECTION).toCompletableFuture() }
             }
+            val outcomes = joinAll(futures)
+            val policies = LinkedHashMap<String, String>(names.size)
+            var failure: Throwable? = null
+            names.zip(outcomes).forEach { (name, outcome) ->
+                val error = outcome.exceptionOrNull() ?: try {
+                    policies[name] = maxmemoryPolicyOf(outcome.getOrThrow())
+                    null
+                } catch (e: RedisException) {
+                    e
+                }
+                if (error != null) {
+                    val first = failure
+                    if (first == null) {
+                        failure = error
+                    } else if (first !== error) {
+                        first.addSuppressed(error)
+                    }
+                }
+            }
+            failure?.let { throw it }
+            return policies
         }
         val standalone = connection as StatefulRedisConnection<ByteArray, ByteArray>
         val info = join(standalone.async().info(MEMORY_SECTION).toCompletableFuture())
@@ -551,8 +573,7 @@ internal class RedisConnections(
 
     override fun close() {
         closed = true
-        pubSub.close()
-        connection.close()
+        closeAll({ pubSub.close() }, { connection.close() })
     }
 
     companion object {
@@ -561,16 +582,18 @@ internal class RedisConnections(
         private const val STANDALONE = "redis"
 
         /**
-         * 从 `INFO memory` 的回复（`field:value` 行，以 CRLF 分隔）中取出 `maxmemory_policy`；没有这个字段时抛出。
+         * 从 `INFO memory` 的回复（`field:value` 行，以 CRLF 分隔）中取出 `maxmemory_policy`；没有这个字段或字段值为空时抛出。
          */
         internal fun maxmemoryPolicyOf(info: String): String = info.lineSequence()
             .map { it.trim() }
             .firstOrNull { it.startsWith(MAXMEMORY_POLICY_FIELD) }
             ?.substring(MAXMEMORY_POLICY_FIELD.length)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
             ?: throw RedisException("INFO $MEMORY_SECTION returned no ${MAXMEMORY_POLICY_FIELD.dropLast(1)}.")
 
         /**
-         * 建立订阅连接；失败时关闭已建立的命令连接（避免泄漏）再抛出。
+         * 建立订阅连接；失败时关闭已建立的命令连接（避免泄漏，清理自身的异常附为 suppressed）再抛出。
          */
         @Suppress("TooGenericExceptionCaught")
         private inline fun <C : StatefulRedisPubSubConnection<ByteArray, ByteArray>> connectPubSub(
@@ -579,8 +602,14 @@ internal class RedisConnections(
         ): C {
             try {
                 return connect()
-            } catch (e: RuntimeException) {
-                commands.close()
+            } catch (e: Throwable) {
+                try {
+                    commands.close()
+                } catch (cleanup: Throwable) {
+                    if (cleanup !== e) {
+                        e.addSuppressed(cleanup)
+                    }
+                }
                 throw e
             }
         }
@@ -696,4 +725,25 @@ internal enum class CommandTimeouts(val clientTimed: Boolean, val guarded: Boole
      * 调用方的客户端：选项未知，由时间轮计时，客户端自己的异常原样传递。
      */
     TIMER(clientTimed = false, guarded = true),
+}
+
+/**
+ * 依次执行全部关闭步骤：前面抛出时不跳过后面的关闭，后续异常附为第一条异常的 suppressed 后抛出。
+ */
+@Suppress("TooGenericExceptionCaught")
+internal fun closeAll(vararg actions: () -> Unit) {
+    var first: Throwable? = null
+    for (action in actions) {
+        try {
+            action()
+        } catch (e: Throwable) {
+            val recorded = first
+            if (recorded == null) {
+                first = e
+            } else if (recorded !== e) {
+                recorded.addSuppressed(e)
+            }
+        }
+    }
+    first?.let { throw it }
 }

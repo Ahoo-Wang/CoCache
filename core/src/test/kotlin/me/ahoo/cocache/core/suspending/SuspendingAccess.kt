@@ -185,6 +185,8 @@ internal class SuspendingBackedStore<K : Any, V : Any>(private val view: Suspend
 
     override fun lookupRemote(key: K): Lookup.Known<V> = call { view.lookupRemote(key) }
 
+    override fun getRemoteWithDigest(key: K): ConditionalGet.Current<V> = call { view.getRemoteWithDigest(key) }
+
     override fun getIfChanged(key: K, known: Digest?): ConditionalGet<V> = call { view.getIfChanged(key, known) }
 
     override fun putIfMatch(key: K, expected: Digest?, value: V): ConditionalPut = call {

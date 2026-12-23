@@ -202,7 +202,7 @@ Without Spring, `CacheRuntime.create(spec)` returns the matching type: `create(s
 | Type | Needs |
 |------|-------|
 | `Cache` | nothing beyond the basic store |
-| `Store` | conditional reads and writes (`getIfChanged`, `putIfMatch`, `deleteIfMatch`) |
+| `Store` | conditional reads and writes (`getRemoteWithDigest`, `getIfChanged`, `putIfMatch`, `deleteIfMatch`) |
 | `VersionedCache`, `VersionedStore` | versioned writes |
 | `SetStore` | set members |
 
@@ -340,35 +340,41 @@ Every type reads through L2 and Redis. `lookup(key)` tells three answers apart:
 `Lookup.Known` is the sealed supertype of `Present` and `Absent`. A read that only answers returns it and throws where `lookup` would return `Unknown`, so matching its result takes two cases. [`lookupRemote`](./store.md#reading), which reads Redis now on a `Store` or `VersionedStore`, is one. A match over `Lookup` itself still has the three cases above.
 
 - **Who gets `Unknown`:** reads without a source (a `Store`, a `VersionedStore`, a `SetStore`, an externally sourced `Cache` read without a loader), and reads with a source when you set `readFailure = THROW`. By default a read with a source loads from it instead.
-- **`unknownRead`** on a `CacheSpec` (externally sourced only), `StoreSpec` or `VersionedStoreSpec` maps `Unknown` for reads without a loader: `THROW` (default) or `ABSENT`, which returns `null` (`Lookup.Absent`) and caches nothing, so the next read asks Redis again. It applies to `getVersioned` as to `get`, not to `getIfChanged`, `lookupRemote` or reads with a loader, and a `SetStore` doesn't have it. Set it in the spec, with `@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)` on an interface, in a [customizer](#customizer), or with `cocache.caches.[name].unknown-read` ([configuration](./configuration.md#policy-properties)); no global layer sets it.
+- **`unknownRead`** on a `CacheSpec` (externally sourced only), `StoreSpec` or `VersionedStoreSpec` maps `Unknown` for reads without a loader: `THROW` (default) or `ABSENT`, which returns `null` (`Lookup.Absent`) and caches nothing, so the next read asks Redis again. It applies to `getVersioned` as to `get`, not to `getRemoteWithDigest`, `getIfChanged`, `lookupRemote` or reads with a loader, and a `SetStore` doesn't have it. Set it in the spec, with `@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)` on an interface, in a [customizer](#customizer), or with `cocache.caches.[name].unknown-read` ([configuration](./configuration.md#policy-properties)); no global layer sets it.
 - **`getAll`** finishes every other key first (releasing leases, writing back loads), then throws a `CacheReadException` whose `unknownKeys` are the keys without an answer and whose `partialResult` holds the values it did get. `lookupAll(keys)` returns a `Lookup` for every key instead of throwing.
 - Load timeouts (`load-timeout`) and rejected loads (`load-max-concurrent`) are not Redis failures: they throw their own exceptions, from `lookup` too.
 - Each `Unknown` counts in `cocache.reads.unknown`, including those mapped to absent, and the Redis failure itself in `cocache.remote.failures`.
 
-**Retry or degrade.** `CacheFailures.isTransient(error)` (`cocache-core`) tells whether a failure is temporary, so a caller can serve a fallback or retry later without catching each exception type:
+**Retry or degrade.** `CacheFailures` (`cocache-core`) classifies temporary failures and provides recovery helpers so callers can serve a fallback or retry later without catching each exception type or writing a broad `catch`:
 
 ::: code-group
 
 ```kotlin [Kotlin]
-val user = try {
-    users[id]
-} catch (e: RuntimeException) {
-    if (CacheFailures.isTransient(e)) fallback(id) else throw e
-}
+// Sync or suspending (inline: supports suspend calls and non-local return)
+val user = CacheFailures.recoverTransient({ users[id] }) { fallback(id) }
+
+// Async
+val future = CacheFailures.recoverTransient(users.async().get(id)) { fallback(id) }
 ```
 
 ```java [Java]
-users.async().get(id).exceptionally(e -> {
-    if (CacheFailures.isTransient(e)) return fallback(id);
-    throw new CompletionException(e);
-});
+// Sync
+User user = CacheFailures.recoverTransient(() -> users.get(id), e -> fallback(id));
+
+// Async (use recoverTransientCompose when the fallback returns a CompletionStage)
+CompletableFuture<User> future = CacheFailures.recoverTransient(
+    users.async().get(id),
+    e -> fallback(id)
+);
 ```
 
 :::
 
+Use `CacheFailures.isTransient(error)` directly when you only need the classification:
+
 - `true`: a load that timed out, was rejected or was cancelled (`SourceLoadTimeoutException`, `SourceLoadRejectedException`, `SourceLoadCancelledException`), and a failed Redis read or write (`CacheReadException`, `CacheWriteException`), unless Redis holds content this version can't read (the cause is a `ForeignFormatException`): a retry would read the same content, so upgrade the instance or deal with that key.
-- `false`: everything else, including your loader's own exceptions and the `UnsupportedOperationException` of a backend that lacks a capability.
-- It unwraps `CompletionException` and `ExecutionException` first, so it takes what `join()`, `get()` or `exceptionally` hands you.
+- `false`: everything else, including your loader's own exceptions, `CancellationException`, `InterruptedException`, and the `UnsupportedOperationException` of a backend that lacks a capability.
+- Both `isTransient` and `recoverTransient` unwrap `CompletionException` and `ExecutionException` first, so the fallback receives the underlying exception and non-transient failures propagate untouched (in async helpers, without double-wrapping `CompletionException`); `Error` is never caught.
 - A write whose [outcome is unknown](./freshness.md#redis-down) is transient too, but check whether it took effect before you retry it.
 
 ## Codecs {#codecs}

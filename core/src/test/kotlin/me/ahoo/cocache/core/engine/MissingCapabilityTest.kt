@@ -124,6 +124,16 @@ class MissingCapabilityTest {
             "conditional"
         )
         assertUnsupported(
+            runCatching { store.getRemoteWithDigest("k") }.exceptionOrNull(),
+            "getRemoteWithDigest",
+            "conditional"
+        )
+        assertUnsupported(
+            unwrap(store.async().getRemoteWithDigest("k").handle { _, e -> e }.join()),
+            "getRemoteWithDigest",
+            "conditional"
+        )
+        assertUnsupported(
             runCatching { store.putIfMatch("k", null, "v") }.exceptionOrNull(),
             "putIfMatch",
             "conditional"

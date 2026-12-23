@@ -18,6 +18,6 @@ import me.ahoo.cocache.api.annotation.CaffeineCache
 import me.ahoo.cocache.api.annotation.CoCache
 import me.ahoo.cocache.example.model.UserExtendInfo
 
-@CoCache(keyPrefix = "userExtendInfo:")
+@CoCache
 @CaffeineCache(maximumSize = 1_000_000, expireAfterAccess = 120)
 interface UserExtendInfoCache : Cache<String, UserExtendInfo>

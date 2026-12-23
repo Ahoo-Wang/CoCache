@@ -17,6 +17,7 @@ import me.ahoo.cocache.api.AsyncCacheLoader
 import me.ahoo.cocache.api.Cache
 import me.ahoo.cocache.api.CacheLoader
 import me.ahoo.cocache.api.Codec
+import me.ahoo.cocache.api.SetStore
 import me.ahoo.cocache.api.Store
 import me.ahoo.cocache.api.Versioned
 import me.ahoo.cocache.api.VersionedCache
@@ -32,6 +33,7 @@ import me.ahoo.cocache.core.Spec
 import me.ahoo.cocache.core.StoreSpec
 import me.ahoo.cocache.core.VersionedCacheSpec
 import me.ahoo.cocache.core.VersionedStoreSpec
+import me.ahoo.cocache.core.codec.StringCodec
 import me.ahoo.cocache.core.policy.CachePolicy
 import me.ahoo.cocache.core.policy.LocalPolicy
 import me.ahoo.cocache.core.policy.UnknownReadMode
@@ -92,7 +94,7 @@ class AnnotatedCacheFactory(
     }
 
     /**
-     * 缓存接口翻译成的 spec（尚未叠加定制器与配置文件）。驱逐检查用它得到尚未创建的权威缓存的 `ttl`。
+     * 缓存接口翻译成的 spec（尚未叠加定制器与配置文件）。
      */
     internal fun specOf(type: Class<*>): Spec<*, *> {
         val cacheName = cacheNameOf(type)
@@ -101,7 +103,30 @@ class AnnotatedCacheFactory(
         }
     }
 
-    private fun specOf(type: Class<*>, apiType: Class<*>, cacheName: String, annotation: CoCache?): Spec<*, *> {
+    /**
+     * 驱逐检查用的 spec（尚未叠加定制器与配置文件）：不解析编解码与数据源 bean（避免启动时提前实例化延迟权威缓存的 `Codec` /
+     * `ObjectMapper`），也不重复记录 [requireNoSource] 告警；保留注解声明的布局与策略字段供 `CacheAssembler.resolve` 求生效 `ttl`。
+     */
+    internal fun evictionSpecOf(type: Class<*>): Spec<*, *> {
+        val cacheName = cacheNameOf(type)
+        return withCacheName(cacheName) {
+            specOf(
+                type,
+                CacheProxies.apiTypeOf(type),
+                cacheName,
+                type.getAnnotation(CoCache::class.java),
+                resolveBeans = false
+            )
+        }
+    }
+
+    private fun specOf(
+        type: Class<*>,
+        apiType: Class<*>,
+        cacheName: String,
+        annotation: CoCache?,
+        resolveBeans: Boolean = true,
+    ): Spec<*, *> {
         // 类型参数按接口继承的那个可声明类型解析：视图接口（`SuspendingStore<K, V>`）与它所属的用户 API 类型的参数相同
         val (keyType, valueType) = generics(type, CacheProxies.declaredTypeOf(type))
         if (apiType != Cache::class.java) {
@@ -114,52 +139,101 @@ class AnnotatedCacheFactory(
         return when (apiType) {
             Cache::class.java -> cacheSpecOf(type, cacheName, annotation, keyType, valueType)
             VersionedCache::class.java -> versionedCacheSpecOf(type, cacheName, annotation, keyType, valueType)
-            Store::class.java -> {
-                requireNoSource(type, apiType, annotation, keyType, valueType)
-                StoreSpec.builder<Any, Any>(cacheName).also {
-                    layoutOf(
-                        annotation,
-                        { ns -> it.namespace = ns },
-                        { prefix -> it.keyPrefix = prefix },
-                        { encoder -> it.keyEncoder = encoder }
-                    )
-                    it.codec = codecOf(cacheName, annotation?.codec, valueType)
-                    unknownReadOf(annotation)?.let { mode -> it.unknownRead = mode }
-                    it.readOnly = readOnly
-                    it.policy(policyOf(type, cacheName, annotation))
-                }.build()
-            }
-            VersionedStore::class.java -> {
-                requireNoSource(type, apiType, annotation, keyType, valueType)
-                VersionedStoreSpec.builder<Any, Any>(cacheName).also {
-                    layoutOf(
-                        annotation,
-                        { ns -> it.namespace = ns },
-                        { prefix -> it.keyPrefix = prefix },
-                        { encoder -> it.keyEncoder = encoder }
-                    )
-                    it.codec = codecOf(cacheName, annotation?.codec, valueType)
-                    unknownReadOf(annotation)?.let { mode -> it.unknownRead = mode }
-                    it.readOnly = readOnly
-                    it.policy(policyOf(type, cacheName, annotation))
-                }.build()
-            }
-            else -> {
-                requireNoSource(type, apiType, annotation, null, null)
-                SetStoreSpec.builder<Any, Any>(cacheName).also {
-                    layoutOf(
-                        annotation,
-                        { ns -> it.namespace = ns },
-                        { prefix -> it.keyPrefix = prefix },
-                        { encoder -> it.keyEncoder = encoder }
-                    )
-                    it.elementCodec = codecOf(cacheName, annotation?.codec, valueType)
-                    it.readOnly = readOnly
-                    it.policy(policyOf(type, cacheName, annotation))
-                }.build()
-            }
+            Store::class.java -> storeSpecOf(type, cacheName, annotation, keyType, valueType, readOnly, resolveBeans)
+            VersionedStore::class.java ->
+                versionedStoreSpecOf(type, cacheName, annotation, keyType, valueType, readOnly, resolveBeans)
+            else -> setStoreSpecOf(type, cacheName, annotation, keyType, valueType, readOnly, resolveBeans)
         }
     }
+
+    @Suppress("LongParameterList")
+    private fun storeSpecOf(
+        type: Class<*>,
+        cacheName: String,
+        annotation: CoCache?,
+        keyType: ResolvableType,
+        valueType: ResolvableType,
+        readOnly: Boolean,
+        resolveBeans: Boolean,
+    ): StoreSpec<Any, Any> {
+        if (resolveBeans) {
+            requireNoSource(type, Store::class.java, annotation, keyType, valueType, "Cache")
+        }
+        return StoreSpec.builder<Any, Any>(cacheName).also {
+            layoutOf(
+                annotation,
+                { ns -> it.namespace = ns },
+                { prefix -> it.keyPrefix = prefix },
+                { encoder -> it.keyEncoder = encoder }
+            )
+            it.codec = codecOrPlaceholder(cacheName, annotation?.codec, valueType, resolveBeans)
+            unknownReadOf(annotation)?.let { mode -> it.unknownRead = mode }
+            it.readOnly = readOnly
+            it.policy(policyOf(type, cacheName, annotation))
+        }.build()
+    }
+
+    @Suppress("LongParameterList")
+    private fun versionedStoreSpecOf(
+        type: Class<*>,
+        cacheName: String,
+        annotation: CoCache?,
+        keyType: ResolvableType,
+        valueType: ResolvableType,
+        readOnly: Boolean,
+        resolveBeans: Boolean,
+    ): VersionedStoreSpec<Any, Any> {
+        if (resolveBeans) {
+            val versionedType = ResolvableType.forClassWithGenerics(Versioned::class.java, valueType)
+            requireNoSource(type, VersionedStore::class.java, annotation, keyType, versionedType, "VersionedCache")
+        }
+        return VersionedStoreSpec.builder<Any, Any>(cacheName).also {
+            layoutOf(
+                annotation,
+                { ns -> it.namespace = ns },
+                { prefix -> it.keyPrefix = prefix },
+                { encoder -> it.keyEncoder = encoder }
+            )
+            it.codec = codecOrPlaceholder(cacheName, annotation?.codec, valueType, resolveBeans)
+            unknownReadOf(annotation)?.let { mode -> it.unknownRead = mode }
+            it.readOnly = readOnly
+            it.policy(policyOf(type, cacheName, annotation))
+        }.build()
+    }
+
+    @Suppress("LongParameterList")
+    private fun setStoreSpecOf(
+        type: Class<*>,
+        cacheName: String,
+        annotation: CoCache?,
+        keyType: ResolvableType,
+        valueType: ResolvableType,
+        readOnly: Boolean,
+        resolveBeans: Boolean,
+    ): SetStoreSpec<Any, Any> {
+        if (resolveBeans) {
+            val setType = ResolvableType.forClassWithGenerics(Set::class.java, valueType)
+            requireNoSource(type, SetStore::class.java, annotation, keyType, setType, "Cache<K, Set<E>>")
+        }
+        return SetStoreSpec.builder<Any, Any>(cacheName).also {
+            layoutOf(
+                annotation,
+                { ns -> it.namespace = ns },
+                { prefix -> it.keyPrefix = prefix },
+                { encoder -> it.keyEncoder = encoder }
+            )
+            it.elementCodec = codecOrPlaceholder(cacheName, annotation?.codec, valueType, resolveBeans)
+            it.readOnly = readOnly
+            it.policy(policyOf(type, cacheName, annotation))
+        }.build()
+    }
+
+    private fun codecOrPlaceholder(
+        cacheName: String,
+        beanName: String?,
+        valueType: ResolvableType,
+        resolveBeans: Boolean,
+    ): Codec<Any> = if (resolveBeans) codecOf(cacheName, beanName, valueType) else UNRESOLVED_CODEC
 
     @Suppress("UNCHECKED_CAST")
     private fun cacheSpecOf(
@@ -262,19 +336,18 @@ class AnnotatedCacheFactory(
      * 权威类型没有数据源（RFC 0005 §4.1）：静默忽略 `loader` 会让使用者误以为未命中会回源，因此启动失败。
      * 存在匹配的 `CacheLoader` bean 时告警：可重建的副本误声明成权威类型，L1 丢失之后读成不存在。
      */
+    @Suppress("LongParameterList")
     private fun requireNoSource(
         type: Class<*>,
         apiType: Class<*>,
         annotation: CoCache?,
-        keyType: ResolvableType?,
-        valueType: ResolvableType?
+        keyType: ResolvableType,
+        valueType: ResolvableType,
+        suggestedType: String,
     ) {
         check(annotation?.loader.isNullOrBlank()) {
             "@CoCache(loader = \"${annotation?.loader}\") is not supported on ${apiType.simpleName} interface[${type.name}]: " +
                 "a ${apiType.simpleName} has no data source. Extend Cache or VersionedCache when the data can be rebuilt from a source."
-        }
-        if (keyType == null || valueType == null) {
-            return
         }
         val matching = listOf(CacheLoader::class.java, AsyncCacheLoader::class.java).flatMap {
             BeanCandidates.namesOf(beanFactory, ResolvableType.forClassWithGenerics(it, keyType, valueType))
@@ -282,7 +355,7 @@ class AnnotatedCacheFactory(
         if (matching.isNotEmpty()) {
             log.warn(
                 "${apiType.simpleName} interface[${type.name}] has matching data source beans $matching, but a ${apiType.simpleName} " +
-                    "never loads: if the data can be rebuilt from them, extend Cache instead (RFC 0005 §4.1)."
+                    "never loads: if the data can be rebuilt from them, extend $suggestedType instead (RFC 0005 §4.1)."
             )
         }
     }
@@ -442,6 +515,12 @@ class AnnotatedCacheFactory(
 
     companion object {
         private val log = LogFactory.getLog(AnnotatedCacheFactory::class.java)
+
+        /**
+         * 驱逐检查解析延迟接口的 spec 时的占位编解码器：只用于满足 spec 非空校验，不会用于实际读写。
+         */
+        @Suppress("UNCHECKED_CAST")
+        private val UNRESOLVED_CODEC: Codec<Any> = StringCodec as Codec<Any>
 
         /**
          * 缓存接口的 key 类型与 value 类型（`SetStore` 为元素类型）；没有具体类型参数、或没有恰好继承一种用户 API 类型时返回 `null`

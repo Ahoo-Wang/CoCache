@@ -7,16 +7,15 @@ Spring wiring code. It is the normative design and lists the invariants that eve
 
 ## Requirements and issues
 
-- Every change starts from an issue. Use the **Bug Report** or **Feature Request** form. A feature
-  request must state its acceptance criteria.
+- Every change starts from an issue. Use the **Bug Report** or **Feature Request** form, or
+  **A skill is wrong** for an installed agent skill. A feature request must state its acceptance criteria.
 - Report security vulnerabilities privately. See [SECURITY.md](SECURITY.md).
 
 ## Branching model
 
-- `main` is where 8.0 is being developed ([RFC 0005](docs/rfc/0005-v8-target-architecture.md) §10). It
-  isn't released until 8.0. Defect fixes for 6.x go to the `6.x` maintenance branch, cut from `v6.10.0`,
-  and 6.10.x patch releases are cut from it; forward-port a fix to `main` when it still applies there.
-  The public wiki is deployed from `6.x` until 8.0 ships.
+- `main` is the active 8.x branch ([RFC 0005](docs/rfc/0005-v8-target-architecture.md)). Defect fixes
+  for 6.x go to the `6.x` maintenance branch, cut from `v6.10.0`, and 6.10.x patch releases are cut
+  from it; forward-port a fix to `main` when it still applies there. The public wiki deploys from `main`.
 - `main` and `6.x` are protected. Changes land only through pull requests that pass every required check.
 - Work on a short-lived branch from `main` (v8) or `6.x` (6.x fixes), named `<type>/<short-description>`, for example
   `fix/stale-l2-fill` or `feat/cluster-codec`. `<type>` is a Conventional Commits type (`feat`, `fix`,

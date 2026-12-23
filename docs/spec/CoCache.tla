@@ -81,7 +81,7 @@ VARIABLES
     owed,       \* owed[n]: a write that has run in L1 and that node n has not processed yet
     lost        \* lost[n]: a frame to n was lost and no resubscription has reset n since
 
-vars == <<db, l1, net, conn, alive, l2, rd, wr, pending, unfilter, chan, nextTok, faults, evicts, noise, noise,
+vars == <<db, l1, net, conn, alive, l2, rd, wr, pending, unfilter, chan, nextTok, faults, evicts, noise,
           l1db, l1ver, floorS, floorR, floorF, owed, lost>>
 
 -----------------------------------------------------------------------------

@@ -99,10 +99,13 @@ cocache:
     degrade-on-error: true
 ```
 
-starter 随后为 Spring 的缓存拦截器换上 `DegradingCacheErrorHandler`。它只对 CoCache 缓存生效：读取失败或写入失败记录为一条 `WARN`（不带堆栈，不含 key；该 logger 开启 `DEBUG` 时改为以 `DEBUG` 级别输出，带堆栈），不重新抛出。Spring 随后把这次读取当作未命中、执行方法，结果不缓存。方法就是数据源，缓存的副本可以跳过。其余失败交给原来的处理器（`CachingConfigurer` 给出的，或 Spring 默认的）：
+starter 随后为 Spring 的缓存拦截器换上 `DegradingCacheErrorHandler`。它只对 CoCache 缓存生效：读取失败或写入失败记录为一条 `WARN`（不含 key；默认不带堆栈，该 logger 开启 `DEBUG` 时这条 `WARN` 附上堆栈），不重新抛出。Spring 随后把这次读取当作未命中、执行方法，结果不缓存。方法就是数据源，缓存的副本可以跳过。其余失败交给原来的处理器（`CachingConfigurer` 给出的，或 Spring 默认的）：
 
 - 其它缓存的失败；
+- 不是这个缓存自己的 Redis 读取失败，如回源被拒绝（`load-max-concurrent`）、加载超时（`load-timeout`），以及方法体读取另一个缓存失败：处理器不抛出时 Spring 照样执行方法，放行它们会让 Redis 故障期间的并发上限失效；
 - CoCache 缓存上失败的失效与清空（`@CacheEvict`，以及结果为 `null` 的 `@CachePut`）。默认的 `invalidate-failure: retry` 下它们不会失败；设置为 `throw` 就是要求看到失败。
+
+不要与 `read-failure: throw` 同时使用：那样 `sync = true` 的读取在 Redis 故障时也以读取失败结束，被放行之后方法直接执行，不受 `load-max-concurrent` 约束。
 
 不用 Spring Boot 时，从 `CachingConfigurer.errorHandler()` 返回 `DegradingCacheErrorHandler(yourHandler)`。
 
@@ -127,8 +130,8 @@ classpath 中有 `spring-tx` 时，starter 用 CoCache 的事务装饰器 `Trans
 |------|-------------|------|
 | `@CacheEvict` | `evict(key)` | 登记到事务。提交之后**以及**回滚之后都失效这个 key。 |
 | `@CacheEvict(beforeInvocation = true)` | `evictIfPresent(key)` | 按 Spring 的要求立即失效，同时登记，提交或回滚之后再失效一次。 |
-| `@CachePut` | `put(key, value)` | 提交之后写入，回滚时丢弃。结果为 `null` 时是一次失效，按 `@CacheEvict` 登记。 |
-| `@CacheEvict(allEntries = true)` | `clear()` | 提交之后清空本实例的 L2，回滚时丢弃。 |
+| `@CachePut` | `put(key, value)` | 提交之后写入，回滚时丢弃。提交结果未知时改为失效这个 key。结果为 `null` 时是一次失效，按 `@CacheEvict` 登记。 |
+| `@CacheEvict(allEntries = true)` | `clear()` | 提交之后清空本实例的 L2，提交结果未知时同样清空，回滚时丢弃。 |
 | `@CacheEvict(allEntries = true, beforeInvocation = true)` | `invalidate()` | 立即清空本实例的 L2。 |
 
 事务之外，所有操作立即执行。
@@ -137,12 +140,15 @@ classpath 中有 `spring-tx` 时，starter 用 CoCache 的事务装饰器 `Trans
 
 - **提交之后失效**。在提交之前失效，并发的读取可能把旧数据缓存起来。对于 `beforeInvocation = true`，提交之后的失效会清掉驱逐与提交之间另一个实例上的读取加载的旧数据。
 - **回滚之后同样失效**。同一事务内的 `@Cacheable(sync = true)` 读取在事务中执行，可能加载到你写入但从未提交的行。Spring 的装饰器在回滚时不执行 `@CacheEvict`，这一行于是会留在 Redis 中直到 `ttl`。
+- **结果未知时失效**。提交可能抛出异常而数据库其实已经提交，例如应答到达之前连接断开。这时 Spring 报告结果未知，或者报告回滚：JPA 加 Hibernate 总是这样，JDBC 在随后的回滚成功时这样。无论哪种，写入 `@CachePut` 的值，可能缓存从未提交的行；丢弃它，旧值又可能留在缓存中直到 `ttl`。CoCache 因此失效这个 key，下一次读取加载数据库中实际的值。提交真的失败时（如约束冲突）看起来一样，代价是多失效一次。没有尝试提交的回滚（方法抛出异常，或调用了 `setRollbackOnly`）仍然丢弃写入的值。`@CacheEvict` 在所有情况下都失效。
+
+  不用 starter 时，即使只有一个事务管理器，也要在它上面登记 `TransactionNestingListener`。否则，事务第一次用到 CoCache 是在另一个同步的 `beforeCommit` 中时（如 `@TransactionalEventListener(phase = BEFORE_COMMIT)`），CoCache 认不出已经尝试提交。
 - **后面的驱逐优先**。提交时 CoCache 先执行失效，再执行写入。对同一个 key 先 `@CachePut` 再 `@CacheEvict`，结果是 key 被驱逐；先 `@CacheEvict` 再 `@CachePut`，结果是新值。
 - **savepoint**。`NESTED` 事务（或编程式 savepoint）回滚时，丢弃 savepoint 之后登记的写入，并立即失效已登记的 key。
 
 ### 事务内的回源 {#transactional-loads}
 
-同步读取还会关注它所在的事务。这包括 `@Cacheable(sync = true)`，以及在任何带数据源的 CoCache 缓存上直接调用的 `get`、`lookup`、`getAll`、`lookupAll` 与 `get(key, loader)`。只作用于 `PlatformTransactionManager` 的读写事务；只读事务、异步与挂起调用、响应式事务都不受影响。
+同步读取还会关注它所在的事务。这包括 `@Cacheable(sync = true)`，以及在任何带数据源的 CoCache 缓存上直接调用的 `get`、`lookup`、`getAll`、`lookupAll` 与 `get(key, loader)`。只作用于 `PlatformTransactionManager` 的读写事务（以及[嵌套在另一个事务管理器的读写事务中](./freshness.md#transactions)的只读事务）；其它只读事务、异步与挂起调用、响应式事务都不受影响。
 
 - **回滚时失效事务加载的内容**（`invalidate-fills-on-rollback`，默认开启）。事务内的加载可能读到你写入但尚未提交的行，并把它缓存到 Redis；Redis 故障时只缓存到本实例的 L2。CoCache 记录事务加载进缓存的每个 key，在事务回滚、提交结果未知，或 `NESTED` 事务回滚到 savepoint 时失效它们。提交时不动它们：那是已提交的数据。例外是回滚过 savepoint 的事务：Spring 先调用全部同步的 `savepointRollback`，再回滚数据库，其它同步在这里读取缓存时加载到的是即将回滚的行。因此这样的事务提交时同样失效它加载过的全部内容，在推迟的 `@CachePut` 写入之前执行，这些写入保留。回滚时已经加载过的 key 在事务的其余部分也与已登记的 key 一样私有加载。正常结束的嵌套事务不改变什么。不需要登记任何东西，从不调用 `@CacheEvict` 的事务也在覆盖范围内。回滚之前，其它调用方仍可能从 Redis 读到未提交的值：回滚把这个窗口从 `ttl` 缩短到事务的时长。
 - **已登记的 key 私有加载**（`fill-in-transaction`，默认 `registered-keys`）。一个 key 在事务中登记失效之后（`@CacheEvict`、`TransactionalInvalidator`），同一事务内再次加载它不碰 Redis、L2 与其它调用方：值只交给这次调用，计入 `cocache.fills.gated`。登记时还会立即丢弃本实例的副本，所以事务内的下一次读取未命中，加载到你自己的写入。这不是保证：其它线程可能先把已提交的值放回 L2。`private` 让读写事务内的全部加载都是私有的，L2 未命中的读取因此每次都调用数据源；`allow` 关闭这一机制。

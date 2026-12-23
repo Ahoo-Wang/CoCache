@@ -39,7 +39,7 @@ cocache:
 
 各层作用于经 [`CoCacheFactory`](./caches.md#factory) 创建的每个缓存：`@CoCache` 接口、spec bean，以及使用 starter 的工厂 bean 的库。直接用 `CacheRuntime.create` 创建的缓存是*未分层*的：任何一层都到不了它，启动日志与端点会标注出来。
 
-全局层中不适用于缓存类型、该层不允许或被[锁定](#locks)的配置项，对这个缓存跳过，而不是让启动失败：启动日志为它记录一行 `WARN`，端点把它列在 [`skippedConfiguration`](#policy-report) 中。全局层确实设置了的值，仍须对它作用到的每个缓存有效：`cocache.defaults.store.tombstone-ttl: forever` 让每个没有自己设置该值的 `VersionedStore` 失败，因为它的墓碑需要有限的寿命。
+全局层中不适用于缓存类型、该层不允许或被[锁定](#locks)的配置项，对这个缓存跳过，而不是让启动失败：启动日志为它记录一行 `WARN`，端点把它列在 [`skippedConfiguration`](#policy-report) 中。`cocache.defaults.store.tombstone-ttl: forever` 对 `VersionedStore` 同样跳过，因为它的墓碑需要有限的寿命（`cocache.caches.[name].tombstone-ttl: forever` 仍会失败）。全局层设置的其它值仍须对它作用到的每个缓存有效。
 
 ### 声明写出了哪些字段 {#declared-fields}
 
@@ -86,7 +86,7 @@ cocache:
 | `cocache.caches-validation` | `fail` \| `warn` | `fail` | `cocache.caches` 中名称对应不上任何缓存的条目、设置了 CoCache 不认识的配置项的条目，或设置了不适用于该缓存的配置项的条目，以及 `cocache.defaults`、`cocache.overrides` 下 CoCache 不认识的配置项，如何处理（见[校验](#validation)） |
 | `cocache.redis.*` | — | — | [Redis 后端](#redis)配置 |
 | `cocache.spring-cache.require-sync` | boolean | `false` | `true`：CoCache 缓存上的 `@Cacheable` 缺少 `sync = true` 时启动失败。`false`：只记录告警。见 [Spring Cache](./spring-cache.md#sync-check)。 |
-| `cocache.spring-cache.degrade-on-error` | boolean | `false` | `true`：Spring 的缓存拦截器改用 `DegradingCacheErrorHandler`，CoCache 缓存的读写失败只记录日志、不重新抛出，Redis 故障期间不带 sync 的 `@Cacheable` 因此执行方法。失败的失效、其它缓存的失败仍交给原来的处理器。见 [Spring Cache](./spring-cache.md#failures)。 |
+| `cocache.spring-cache.degrade-on-error` | boolean | `false` | `true`：Spring 的缓存拦截器改用 `DegradingCacheErrorHandler`，CoCache 缓存的 Redis 读取失败与写入失败只记录日志、不重新抛出，Redis 故障期间不带 sync 的 `@Cacheable` 因此执行方法。被拒绝或超时的加载、失败的失效、其它缓存的失败仍交给原来的处理器。见 [Spring Cache](./spring-cache.md#failures)。 |
 | `cocache.refresh-executor` | bean 名 | 内置 | 执行[提前刷新](./freshness.md#refresh-ahead)回源的 `Executor` bean。见[执行器](#executors)。 |
 | `cocache.executor` | bean 名 | 内置 | 执行[异步](./async.md)与[挂起](./coroutines.md)视图的 `Executor` bean：它们的续接、共享加载，以及经它们调用的同步 loader。见[执行器](#executors)。 |
 | `management.health.cocache.enabled` | boolean | `true` | 注册 `cocache` 健康检查（见[下文](#actuator)） |
@@ -111,7 +111,7 @@ cocache:
 | `load-max-concurrent` | 整数或 `unlimited` | `unlimited` | — | 每个实例上每个缓存同时进行的数据源加载数上限 |
 | `load-acquire-timeout` | 时长 | `1s` | — | 加载等待许可的最长时间，超时抛出 `SourceLoadRejectedException` |
 | `load-timeout` | 时长 | `30s` | — | 一次加载的上限。`AsyncCacheLoader` 的一次加载超过它时以 `SourceLoadTimeoutException` 失败并释放 lease；等待别的调用方加载的读取，在这次加载进行了这么久之后同样失败，之后的读取开始新的加载，不再排在它后面。同步 loader 无法被外部结束，请给它自己的超时。见[异步 API](./async.md#timeouts)。 |
-| `read-timeout` | 时长 | `cocache.redis.command-timeout` | — | 缓存每次 Redis 读取（`get`、`getAll`、`getIfChanged`）的时限，以 `command-timeout` 为上限。超时按 Redis 读取失败处理：有数据源的读取由 `read-failure` 决定，没有数据源的读取为 [`Lookup.Unknown`](./caches.md#unknown)。用于不能回退到数据源、又不能在 Redis 卡顿时等满 `command-timeout` 的缓存。 |
+| `read-timeout` | 时长 | `cocache.redis.command-timeout` | — | 缓存每次 Redis 读取（`get`、`getAll`、`lookupRemote`、`getRemoteWithDigest`、`getIfChanged`）的时限，以 `command-timeout` 为上限。超时按 Redis 读取失败处理：有数据源的读取由 `read-failure` 决定，没有数据源的读取为 [`Lookup.Unknown`](./caches.md#unknown)。用于不能回退到数据源、又不能在 Redis 卡顿时等满 `command-timeout` 的缓存。 |
 | `local-maximum-size` | 整数 | `10000` | `@CaffeineCache.maximumSize` | 每个实例 L2 的最大条目数 |
 | `invalidate-failure` | `retry` \| `throw` | `retry` | — | `Cache.invalidate` 失败时：进入后台重试队列，或抛出 `CacheWriteException`。删除派生副本总是安全的，所以默认重试，外部来源的缓存也一样。权威类型的删除总是抛出、从不重试。见[写入时 Redis 故障](./freshness.md#redis-down)。 |
 | `read-failure` | `degrade` \| `throw` | `degrade` | — | 有数据源（声明的 loader 或调用级 loader）的读取在 Redis 失败时：从数据源加载，或回答 [`Lookup.Unknown`](./caches.md#unknown)，于是 `get` 抛出 `CacheReadException` |
@@ -152,7 +152,7 @@ cocache.redis.command-timeout: "1500" needs a unit, e.g. 1500ms, 5m, PT2M.
 | 哨兵值 | 配置项 | 含义 |
 |--------|--------|------|
 | `forever` | `ttl`、`tombstone-ttl` | 永不过期。取最小值时任何有限寿命都优先于它。 |
-| `off`（或 `0s`） | `refresh-window` | 不提前刷新。在 YAML 中要加引号（`"off"`）：YAML 把不带引号的 `off` 读作 `false`，让启动失败。 |
+| `off`（或 `0s`） | `refresh-window` | 不提前刷新。在 YAML 中加引号（`"off"`）更清晰，但 YAML 把不带引号的 `off` 读作 `false` 时同样按 `off` 接受。 |
 | `unlimited` | `load-max-concurrent` | 不限制。`0` 会失败。 |
 
 - 除 `refresh-window: 0s` 之外，只有 `ttl-jitter`、`lease-wait` 与 `load-acquire-timeout` 可以为 `0s`；其它时长都必须为正。任何时长都不能为负，也不能超过 100 年。100 年的上限在创建缓存时检查，所以只让这个值作用到的缓存失败。
@@ -323,7 +323,7 @@ TLS 遵循 Spring Boot 的 SSL bundle（`spring.data.redis.ssl.bundle`）。`red
 
 `VersionedStore` 的墓碑总会过期，但驱逐它只会让迟到的旧版本提前可写，所以墓碑不计入。
 
-缓存的 `ttl` 是 `forever` 时，条目也可能过期：写入时给出 `ttl`（`put(key, value, ttl)`、`putAll(entries, ttl)`、`putIfMatch(…, ttl)`、`putIfNewer(…, ttl)`、`SetStore.put(key, set, ttl)`），或 spec 的 `ttlOf`，写出的 key 带到期时间，例如吊销表的条目。配置里看不出这些条目，每个实例在运行中得知：它第一次写入这样的条目，或从 Redis 读到带到期时间的条目（无论哪个实例写入的）之后，这个缓存在该实例上算作 `ttl` 有限。健康检查的详情立即计入它，不再读取 Redis；出现新的风险时记录告警。启动时看不到这些条目，所以 `fail` 无法因它们让启动失败；从未写入或读到这类条目的实例（或只经 `getIfChanged` 读取，它不返回到期时间）仍报告安全。写入自带寿命的条目的权威缓存应当用 `noeviction`。只检查建在 Redis 后端上的运行时，包括自己声明的，以及被包装的 Redis 后端（如 `HookedBackend`）。见 [maxmemory-policy](../operations/index.md#maxmemory-policy)。
+缓存的 `ttl` 是 `forever` 时，条目也可能过期：写入时给出 `ttl`（`put(key, value, ttl)`、`putAll(entries, ttl)`、`putIfMatch(…, ttl)`、`putIfNewer(…, ttl)`、`SetStore.put(key, set, ttl)`），或 spec 的 `ttlOf`，写出的 key 带到期时间，例如吊销表的条目。配置里看不出这些条目，每个实例在运行中得知：它第一次写入这样的条目，或从 Redis 读到带到期时间的条目（无论哪个实例写入的）之后，这个缓存在该实例上算作 `ttl` 有限。健康检查的详情立即计入它，不再读取 Redis；出现新的风险时记录告警。启动时看不到这些条目，所以 `fail` 无法因它们让启动失败；从未写入或读到这类条目的实例（或只经 `getIfChanged`、`getRemoteWithDigest` 读取，它们不返回到期时间）仍报告安全。写入自带寿命的条目的权威缓存应当用 `noeviction`。只检查建在 Redis 后端上的运行时，包括自己声明的，以及被包装的 Redis 后端（如 `HookedBackend`）。见 [maxmemory-policy](../operations/index.md#maxmemory-policy)。
 
 检查不止于启动：
 
@@ -386,7 +386,7 @@ CoCache 不会带着无法兑现的配置运行，而是让启动失败。
 
 **全局层。** `cocache.defaults` 与 `cocache.overrides` 下 CoCache 不认识的键同样按 `caches-validation` 处理，在任何缓存创建之前检查：`fail` 启动失败，`warn` 告警并忽略这个键。它多半是 6.x 留下的，如 `cocache.defaults.ttl`（8.x 的字段在 `cocache.defaults.cache` 或 `cocache.defaults.store` 之下）或 `cocache.defaults.key-prefix`（现在是 `cocache.key-prefix`）；信息给出每一层的键该放在哪里（见[升级](./upgrade.md#configuration)）。`cocache` 下的其它配置项（如 `cocache.redis.*`）按 Spring Boot 的一般规则绑定：不认识的键被忽略。
 
-第三条只告警，是因为这样的缓存可能在启动之后才创建，而事故中写下的覆盖不应让应用起不来。名称检查只在所有单例创建完成时执行一次，看不到库在那之后才创建的缓存（在运行时，或在延迟初始化的 bean 中）。这样的库以 `CacheNameContributor` bean 发布它可能创建的缓存名。这个接口在 `cocache-spring` 中，库发布它不必依赖 starter：
+第四条（未分层的缓存）只告警，是因为这样的缓存可能在启动之后才创建，而事故中写下的覆盖不应让应用起不来。名称检查只在所有单例创建完成时执行一次，看不到库在那之后才创建的缓存（在运行时，或在延迟初始化的 bean 中）。这样的库以 `CacheNameContributor` bean 发布它可能创建的缓存名。这个接口在 `cocache-spring` 中，库发布它不必依赖 starter：
 
 ```kotlin
 import me.ahoo.cocache.spring.CacheNameContributor

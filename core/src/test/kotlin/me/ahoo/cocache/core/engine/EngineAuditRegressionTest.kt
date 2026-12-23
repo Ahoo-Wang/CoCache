@@ -15,6 +15,7 @@ package me.ahoo.cocache.core.engine
 
 import me.ahoo.cocache.api.CacheLoader
 import me.ahoo.cocache.api.CacheReadException
+import me.ahoo.cocache.api.Codec
 import me.ahoo.cocache.api.Lookup
 import me.ahoo.cocache.api.Versioned
 import me.ahoo.cocache.api.spi.Envelope
@@ -22,6 +23,7 @@ import me.ahoo.cocache.api.spi.L1Read
 import me.ahoo.cocache.core.CacheRuntime
 import me.ahoo.cocache.core.ForeignFormatException
 import me.ahoo.cocache.core.RetryPolicy
+import me.ahoo.cocache.core.TtlFunction
 import me.ahoo.cocache.core.cacheSpec
 import me.ahoo.cocache.core.clock.ManualClock
 import me.ahoo.cocache.core.codec.StringCodec
@@ -398,6 +400,42 @@ class EngineAuditRegressionTest {
         runCatching { sets.putAll(mapOf(badKey to setOf("a")), ttl) }.exceptionOrNull()
             .assert().isInstanceOf(IllegalArgumentException::class.java)
         requireNotNull(rt.admin("bad-key-sets")).observedEntryTtl.assert().isNull()
+    }
+
+    @Test
+    fun storePutAllDoesNotInvokeTtlOfWhenLaterValueFailsEncoding() {
+        val failingCodec = object : Codec<String> {
+            override fun encode(value: String): ByteArray {
+                require(value != "bad") { "cannot encode bad" }
+                return StringCodec.encode(value)
+            }
+
+            override fun decode(bytes: ByteArray): String = StringCodec.decode(bytes)
+        }
+        val ttlCalls = AtomicInteger()
+        val rt = runtime()
+        val store = rt.create(
+            storeSpec<String, String>("encode-fail-store") {
+                codec = failingCodec
+                ttlOf = TtlFunction { _, _ ->
+                    ttlCalls.incrementAndGet()
+                    Duration.ofMinutes(5)
+                }
+            }
+        )
+        runCatching { store.putAll(linkedMapOf("k1" to "good", "k2" to "bad")) }.exceptionOrNull()
+            .assert().isInstanceOf(IllegalArgumentException::class.java)
+        ttlCalls.get().assert().isZero()
+        requireNotNull(rt.admin("encode-fail-store")).observedEntryTtl.assert().isNull()
+    }
+
+    @Test
+    fun setStoreOnHitDoesNotRecordObservedEntryTtlForAbsentEnvelope() {
+        val rt = runtime()
+        val sets = rt.create(setStoreSpec<String, String>("absent-ttl-sets") { elementCodec = StringCodec })
+        backend.afterRead = { _, _ -> L1Read.Hit(Envelope.Absent, backend.format, Duration.ofSeconds(30)) }
+        sets["k"].assert().isEmpty()
+        requireNotNull(rt.admin("absent-ttl-sets")).observedEntryTtl.assert().isNull()
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -5,7 +5,83 @@ description: CoCache 版本发布历史和重要变更。
 
 # 更新日志
 
-## v8.2.1（当前版本） {#v8-2-1}
+## 未发布 {#unreleased}
+
+### 修复：过载时不再丢失回源许可 {#unreleased-load-permits}
+
+- 设置了 `load-max-concurrent` 时，许可交给等待中的加载的同一刻，它的 `load-acquire-timeout` 恰好到期，这个许可就永久丢失。持续过载时许可逐个泄漏，直到这个缓存拒绝所有加载，过载结束之后也不恢复，只能重启。现在与到时同时到达的许可算取得，与取消同时到达的先归还。
+
+### 修复：重新订阅被拒绝之后不再收不到失效 {#unreleased-resubscribe}
+
+- 订阅连接断开之后，Lettuce 用一条命令重新订阅它的全部频道，被拒绝时只记录日志。这时连接上没有任何订阅，却照样应答 `PING`：实例从此错过所有失效，健康检查仍是 `UP`。Redis Cluster 的 `sharded` 模式下，一条节点连接上有两个以上不同槽的频道时，每次重连都会如此（`CROSSSLOT`）；默认的 `pubsub` 模式下，需要恰好在那一刻被拒绝，如长时间运行的脚本期间的 `BUSY`。现在断开的连接上的每个频道都算未确认，直到 Redis 确认它：每次得到 `PONG` 的心跳清空它的 L2 副本，并单独重新订阅。
+- `sharded` 模式下，Lettuce 跟随 `MOVED` 应答、经一条 CoCache 没有监视的连接订阅时，也会如此：目标是刚加入集群的主节点，或 `MOVED` 给出的地址与客户端拓扑视图中的不同（如设置了 `cluster-announce-hostname`，`MOVED` 仍给出 IP）。这条连接断开，或被拓扑刷新关闭之后，其上的频道再也收不到失效。现在心跳会一直重新订阅这些频道，直到由它监视的连接确认。
+- 期间 `/actuator/health/cocache` 报告 `DOWN`，信息为 `Unconfirmed subscriptions: …`，`pubsub` 模式也是如此。原来的信息是 `Unconfirmed sharded subscriptions: …`。
+
+### 修复：`degrade-on-error` 不再绕过加载的上限 {#unreleased-degrade-on-error}
+
+- 开启 `cocache.spring-cache.degrade-on-error: true` 时，`DegradingCacheErrorHandler` 放行 CoCache 缓存的全部读取失败，Spring 随后执行方法。对 `@Cacheable(sync = true)`，这包括被 `load-max-concurrent` 拒绝的加载与超过 `load-timeout` 的加载，Redis 故障期间数据源因此失去保护。现在只有这个缓存自己的 Redis 读取失败（`CacheReadException`）降级；其它读取失败，包括不合法的 key、声明的 loader 失败，以及方法体读取另一个缓存失败，交给原来的处理器，与不开启时相同。
+- 没有数据源的读取（`Store`，或外部来源的 `Cache` 上不带 loader 的读取）不再继承它合并到的、别的调用方的加载失败：那次加载失败、被拒绝或超过 `load-timeout` 时，它自己读 Redis，而不是抛出那次加载的异常。
+
+### 修复：多个事务管理器的事务相互嵌套 {#unreleased-nested-managers}
+
+- 在另一个事务管理器的读写事务中开始的事务看得到外层未提交的数据，它的缓存操作却随内层结束。外层回滚之后，未提交的值留在 Redis 中直到 `ttl`；失效也可能早于外层的提交执行，被并发的读取抵消。现在失效在外层结束之后再执行一次，外层回滚时失效内层加载的内容，内层的 `@CachePut` 改为失效它的 key，不写入可能来自未提交数据的值。starter 为应用上下文中的全部事务管理器接好这一机制，只有一个时什么也不做。见[在事务中失效](./freshness.md#transactions)。
+- 新增公开 API：`cocache-spring` 的 `TransactionNestingListener`，供不用 starter 的应用使用。
+
+### 修复：提交结果未知时，`@CachePut` 改为失效它的 key {#unreleased-unknown-commit}
+
+- 提交抛出异常、数据库却可能已经提交时（例如应答到达之前连接断开），CoCache 直接丢弃这个事务中推迟的 `@CachePut`，也不失效它们的 key。如果数据库其实已经提交，缓存一直返回旧值，直到 `ttl`。现在失效这些 key，下一次读取加载数据库中实际的值。推迟的 `@CacheEvict(allEntries = true)` 在这种情况下现在也会执行。
+- Spring 把提交失败报告为回滚时同样如此：`JpaTransactionManager` 加 Hibernate 的提交失败都这样报告，`JdbcTransactionManager` 在随后的回滚成功时这样报告。提交真的失败时（如约束冲突）现在会多失效一次。没有尝试提交的回滚仍然丢弃两者。
+- 不用 starter 时，如果事务第一次用到 CoCache 可能是在另一个同步的 `beforeCommit` 中，只有一个事务管理器也要登记 `TransactionNestingListener`。见 [Spring Cache](./spring-cache.md#transactions)。
+
+## v8.3.0（当前版本） {#v8-3-0}
+
+**模块组：** `me.ahoo.cocache` · 发布于 2026-12-15 · 次版本：新增 `Store.getRemoteWithDigest` / `ConditionalGet.Current<V>` 与 `CacheFailures.recoverTransient` / `recoverTransientCompose`，停止已发布库元数据向外泄漏内部 BOM，并包含核心引擎、Redis 后端、Spring Boot starter、示例应用、文档与依赖更新等多项修复与改进（#1045–#1060）。仅向后兼容地新增公开 API，线格式与频道都不变，8.3.0 实例可以与 8.2.x、8.1.x、8.0.x 实例共用 Redis，逐台升级。
+
+### 新增：`Store.getRemoteWithDigest` 与 `ConditionalGet.Current<V>` {#v8-3-0-get-remote-with-digest}
+
+- **`ConditionalGet.Current<V>`（`cocache-api`）**：新增由 `ConditionalGet.Present<V>` 与 `ConditionalGet.Absent` 实现的密封父类型（不含 `Unchanged`），支持完备的二分支 Kotlin `when` 与 Java 21 `switch`，同时保持既有三分支 `ConditionalGet<V>` 匹配的源码与二进制兼容。
+- **`Store.getRemoteWithDigest(key)`**：覆盖 `Store`、`AsyncStore`、`SuspendingStore` 以及 `@CoCache` 接口代理派发，让读-改-写调用方直接读取当前 L1 值与 SHA-256 摘要，无需向 `getIfChanged` 传入 `ifNoneMatch = null` 或处理不可达的 `Unchanged` 分支，同时保持能力校验与 `CacheReadException` 错误上报（`operation = "getRemoteWithDigest"`）。见[条件写入](./store.md#conditional-writes)。（#1060）
+
+### 新增：`CacheFailures.recoverTransient` 与 `recoverTransientCompose` {#v8-3-0-recover-transient}
+
+- **`CacheFailures` 辅助方法（`cocache-core`）**：新增 `recoverTransient`（覆盖 Kotlin 同步与 `suspend` 的 `@JvmSynthetic inline` 重载、Java 同步 `Supplier` / `Function` 重载及异步 `CompletionStage` 重载）与 `recoverTransientCompose`（返回 `CompletionStage` 的异步回退）。
+- **聚焦暂时性故障恢复**：先解包 `CompletionException` / `ExecutionException` 链再调用 `CacheFailures.isTransient` 判断，让非暂时性错误（`Error`、`CancellationException`、`InterruptedException`、`ForeignFormatException`、loader 自身异常等）原样传播，不再需要宽泛的 `catch (Exception)`。见[读取：存在、不存在与未知](./caches.md#unknown)。（#1059）
+
+### 变更：已发布库元数据不再泄漏内部 BOM {#v8-3-0-publication-metadata}
+
+- **精简 `.pom` 与 `.module` 元数据**：不再通过 `api(platform(...))` 从已发布库向外导出 `cocache-dependencies`，避免下游构建继承 `spring-boot-dependencies` 或内部测试/检查约束（`fluent-assert-bom`、`mockk`、`lincheck`、`detekt-formatting`、`springdoc`）。各已发布库的依赖均输出精确解析版本（`kotlin-stdlib` 2.2.21、`kotlinx-coroutines-core` 1.10.2，保持 Spring Boot 4.0–4.2 兼容）；`cocache-bom` 与 `cocache-dependencies` 发布保持不变。
+- **CI 加固**：将 `-PtestJavaVersion` 与 JUnit 发现告警提升扩展到 `:cocache-example:test`，并将 Detekt `autoCorrect` 在 CI 环境下默认设为 `false`（本地仍为 `true`）。（#1056）
+
+### 修复：核心引擎取消、指标、分配与亚毫秒时长 {#v8-3-0-core}
+
+- **取消检查与加载指标顺序**：`ensureNotInterrupted()` 现在在内联模式短路前检查协程取消状态（`ensureActive()`），`SourceCalls.guardedLoad` 在获取并发许可与记录加载耗时前执行该检查；`CoherentEngine.refreshThrough` 遇到关闭后的致命故障时立即中止，不再回退到 `loadThrough`。
+- **`SetEngine` `misses` 指标对齐与 L2 命中分配**：将 `SetEngine` 的 `misses` 统计与 `CacheMetrics` / `CacheCounters` 对齐（在合并前、key 校验后按 key 统计 L2 未命中，覆盖同步/异步/挂起视图与 `getAll`），为 `value == null` 保护 `recordEntryTtl`，并预分配跨视图复用的命中路径 lambda。
+- **误报 `refreshSkipped` 与其它清理**：`FillOutcome.ADVANCED` / `UNKNOWN` 条目与无数据源缓存不再安排 `refreshAt` 或误增 `refreshSkipped`；`SingleFlight.SourceInterrupts.exit(null)` 清理 `ThreadLocal`；`CoherentEngine.putsOf` 先完成批量值编码再调用 `ttlOf`；在 `MultiNodeSimulationTest` 中补充异步带版本乱序/故障仿真覆盖。（#1052）
+- **亚毫秒 `Duration` 截断归零**：防止正的亚毫秒时长在 `RetryPolicy.backoff`、`InvalidationRetrier.schedule`、`SourceCalls.acquirePermit`、`CachePolicy.valueTtl()`、`TtlRules.fillTtl`、引擎与 `InMemoryBackend` 中静默截断为 `0 ms`，同时保持 `Duration.ZERO` 语义不变。（#1058）
+
+### 修复：Redis 时钟回拨、分片心跳、驱逐检查、关闭路径与 `JacksonCodec` {#v8-3-0-redis}
+
+- **抗时钟回拨的租约与刷新抢占**：`READ` Lua 脚本对 `E` 租约与 `V` 刷新令牌改用 `not (held >= 0 and held <= ttl)`，使 NTP 回拨或 `NaN` 时间戳下仍可安全抢占，不再返回大于 `lease.ttl` 的剩余时间。
+- **分片 Pub/Sub 心跳健康状态**：当存在仍处于 `unconfirmed` 的活跃订阅时，`ShardedInvalidationChannel` 报告不健康并在重新确认后自动恢复，且不干扰健康分片。
+- **单 key `fill` 拒绝异常映射**：单 key `RedisL1Store.fill` 现在与 `write()` 一致，将同步派发拒绝映射为 `L1RejectedException`。
+- **并发 Cluster `maxmemory-policy` 检查与空白策略拒绝**：并发查询 Cluster 所有主节点（受单次 `commandTimeout` 约束），并在 `maxmemoryPolicyOf()` 与 `StoreEvictionRisk.assess()` 中拒绝空白策略值。
+- **稳健的 `close()` 路径**：`RedisBackend` 与 `RedisConnections` 在某一步清理失败时仍会关闭其余自有连接、客户端与 Netty 资源，并将次生清理异常附加为 suppressed 异常。
+- **脚本与编解码效率**：`VERSIONED_STATE` 改用 `GETRANGE` + `STRLEN` 仅读取头部，`RECLAIM` 改用 `HKEYS` 计算哈希指纹而非 `HGETALL`，`decodeScalar` 在截断的格式 2 `V` 上保留 `refreshGranted`，`Subscription.close()` 保证幂等，且 `JacksonCodec` 预缓存 `ObjectReader`。（#1053）
+
+### 修复：Spring 分层策略、配置校验、驱逐检查快照与 Actuator 端点 {#v8-3-0-spring}
+
+- **按不等式拆分的刷新窗口钳位（`PolicyLayering`）**：将全局/按缓存的刷新窗口冲突检查分别限定在 `{REFRESH_WINDOW, LOCAL_MAX_AGE}` 与 `{REFRESH_WINDOW, TTL, TTL_JITTER}` 内，无匹配定制器时跳过中间草稿构建，并在 `fillModes == null` 时按规则上报/校验事务填充配置键。
+- **绑定期校验与宽松绑定**：`CoCacheProperties.caches` 在绑定期对仅大小写不同的缓存名快速失败（`Locale.ROOT`）；`storeEvictionCheckInterval` 与 `invalidateBatchSize > 0` 在绑定期校验；`cocache.metrics.local-hits` 通过 Spring Boot `Binder` 支持宽松绑定（`local-hits` / `localHits`）。
+- **`StoreEvictionCheck` 原子快照与 `AnnotatedCacheFactory`**：通过不可变原子 `Snapshot` 发布驱逐结论（保持 Redis I/O 在 `stateLock` 之外），失败时清理 `checkedOnCreation`，避免驱逐检查提前实例化延迟编解码器，并检测权威存储上的 `<K, Versioned<V>>` / `<K, Set<E>>` loader。
+- **Actuator 与错误处理器日志**：`CoCacheEndpoint` 将非法 key 引起的 `IllegalArgumentException` 转为 HTTP 400（`InvalidEndpointRequestException`）而非 500；`DegradingCacheErrorHandler` 始终以 `WARN` 级别记录日志（开启 `DEBUG` 时在 `WARN` 日志中附带堆栈）。（#1055）
+
+### 改进：示例 WebFlux 控制器、文档与依赖更新 {#v8-3-0-misc}
+
+- **非阻塞示例控制器**：将 `cocache-example` 的 WebFlux 控制器迁移为非阻塞的 `suspending()` 视图与 `Mono` `@Cacheable`，并统一使用默认 `cocache:` `keyPrefix`。（#1057）
+- **文档、skills、TLA+ 规约与 `jmh-compare.sh`**：同步中英文 wiki、`docs/architecture.md`、agent skills、TCK KDoc 与 `docs/spec/CoCache.tla`，并加固 `scripts/jmh-compare.sh` 的模块目录解析。（#1054）
+- **依赖更新**：升级 `org.graalvm.buildtools.native` 至 `1.1.21`、`org.jetbrains.dokka` 至 `2.3.1`、`renovatebot/github-action` 至 `v48.0.2`。（#1045、#1046、#1048）
+
+## v8.2.1 {#v8-2-1}
 
 **模块组：** `me.ahoo.cocache` · 修订版本：包含核心引擎、Redis 后端与 Spring 集成中的 23 处缺陷修复（#1040–#1043）以及依赖更新。API、线格式与频道都不变，8.2.1 实例可以与 8.2.0、8.1.x、8.0.x 实例共用 Redis，逐台升级。
 

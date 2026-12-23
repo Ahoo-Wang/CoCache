@@ -41,6 +41,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import java.io.IOException
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
@@ -63,6 +64,17 @@ class CacheProxiesTest {
     interface IndexStore : SetStore<String, String>
 
     interface PolicyStore : Store<String, String>
+
+    /**
+     * 用户接口以 default 方法重写 API 类型的 default 方法：代理调用用户的重写，而不覆盖它。
+     */
+    interface OverridingPolicyStore : Store<String, String> {
+        override fun getRemoteWithDigest(key: String): ConditionalGet.Current<String> =
+            when (val current = super.getRemoteWithDigest(key)) {
+                is ConditionalGet.Present -> ConditionalGet.Present("custom:${current.value}", current.digest)
+                ConditionalGet.Absent -> ConditionalGet.Absent
+            }
+    }
 
     interface OrderCache : VersionedCache<String, String>
 
@@ -125,6 +137,8 @@ class CacheProxiesTest {
         val second = cache.putIfMatch("c", written.digest, "v2", Duration.ofMinutes(1)) as ConditionalPut.Written
         cache.putIfMatch("c", written.digest, "v3").assert().isEqualTo(ConditionalPut.Conflict(second.digest))
         cache.getIfChanged("c", null).assert().isEqualTo(ConditionalGet.Present("v2", second.digest))
+        cache.getRemoteWithDigest("c").assert().isEqualTo(ConditionalGet.Present("v2", second.digest))
+        cache.getRemoteWithDigest("absent").assert().isEqualTo(ConditionalGet.Absent)
         (cache.lookupRemote("c") as Lookup.Present).value.assert().isEqualTo("v2")
         cache.lookupRemote("absent").assert().isInstanceOf(Lookup.Absent::class.java)
         cache.deleteIfMatch("c", written.digest).assert().isEqualTo(ConditionalDelete.Conflict(second.digest))
@@ -137,6 +151,11 @@ class CacheProxiesTest {
         cache.delete("p")
         cache["p"].assert().isNull()
         cache.async().assert().isSameAs(store.async())
+
+        val overriding = CacheProxies.create(OverridingPolicyStore::class.java, store)
+        val written2 = overriding.putIfMatch("o", null, "v1") as ConditionalPut.Written
+        overriding.getRemoteWithDigest("o").assert().isEqualTo(ConditionalGet.Present("custom:v1", written2.digest))
+        overriding.getRemoteWithDigest("absent").assert().isEqualTo(ConditionalGet.Absent)
     }
 
     @Test
@@ -235,7 +254,10 @@ class CacheProxiesTest {
 
             @Suppress("UNCHECKED_CAST")
             val proxy = CacheProxies.create(apiType as Class<ReadableCache<*, *>>, target)
-            val methods = apiType.methods.filter { it.declaringClass != Any::class.java }
+            // 只看实例方法：接口的 default 方法另有编译器生成的静态访问器（`access$getRemoteWithDigest$jd`），代理不经过它
+            val methods = apiType.methods.filter {
+                it.declaringClass != Any::class.java && !Modifier.isStatic(it.modifiers)
+            }
             methods.forEach { method ->
                 val args = method.parameterTypes.map { argumentOf(it) }.toTypedArray()
                 runCatching { method.invoke(proxy, *args) }.exceptionOrNull()

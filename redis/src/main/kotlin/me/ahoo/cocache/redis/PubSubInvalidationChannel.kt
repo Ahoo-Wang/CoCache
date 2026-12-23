@@ -28,6 +28,7 @@ internal class PubSubInvalidationChannel(
 ) : RedisInvalidationChannel(connections, heartbeat, ackTimeout) {
     init {
         connections.pubSub.addListener(Adapter())
+        watchDisconnects(connections.pubSub) { lost(listeners.keys) }
         start()
     }
 
@@ -49,6 +50,7 @@ internal class PubSubInvalidationChannel(
 
     override fun ping() {
         connections.join(connections.pubSub.async().ping().toCompletableFuture())
+        retryUnconfirmed()
     }
 
     private inner class Adapter : RedisPubSubAdapter<ByteArray, ByteArray>() {

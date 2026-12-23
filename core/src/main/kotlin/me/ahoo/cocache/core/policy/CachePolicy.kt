@@ -92,7 +92,7 @@ class CachePolicy internal constructor(
         val base = ttl ?: return null
         val amplitude = effectiveJitter(base).toMillis()
         if (amplitude == 0L) {
-            return base
+            return base.boundedTtl()
         }
         val millis = base.toMillis() + ThreadLocalRandom.current().nextLong(-amplitude, amplitude + 1)
         return Duration.ofMillis(millis.coerceAtLeast(1))
@@ -470,3 +470,9 @@ internal fun Duration.boundedTtl(): Duration = when {
     this < Duration.ofMillis(1) -> Duration.ofMillis(1)
     else -> this
 }
+
+/**
+ * 把正时长换算为毫秒（亚毫秒正时长向上取整到 1 毫秒，避免截断为 0）；零与负时长保留原毫秒值。
+ */
+internal fun Duration.toPositiveMillis(): Long =
+    if (!isNegative && !isZero) toMillis().coerceAtLeast(1L) else toMillis()

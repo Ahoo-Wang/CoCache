@@ -40,6 +40,7 @@ import org.springframework.cache.annotation.EnableCaching
 import org.springframework.context.ApplicationContext
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.context.annotation.Lazy
 import org.springframework.core.Ordered
 import org.springframework.transaction.SavepointManager
 import org.springframework.transaction.TransactionDefinition
@@ -48,6 +49,7 @@ import org.springframework.transaction.annotation.Transactional
 import org.springframework.transaction.interceptor.TransactionAspectSupport
 import org.springframework.transaction.support.AbstractPlatformTransactionManager
 import org.springframework.transaction.support.DefaultTransactionStatus
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -156,6 +158,26 @@ class TransactionalFillTest {
         fun hookedBackend(): CoherenceBackend = HookedBackend(InMemoryBackend()).apply { closesDelegate = true }
     }
 
+    /**
+     * 第二个数据源的事务管理器；延迟创建，同样登记得到。
+     */
+    class AuditTransactions : AbstractPlatformTransactionManager() {
+        override fun doGetTransaction(): Any = Any()
+
+        override fun doBegin(transaction: Any, definition: TransactionDefinition) = Unit
+
+        override fun doCommit(status: DefaultTransactionStatus) = Unit
+
+        override fun doRollback(status: DefaultTransactionStatus) = Unit
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    class AuditConfig {
+        @Bean
+        @Lazy
+        fun auditTransactions(): AuditTransactions = AuditTransactions()
+    }
+
     @EnableCaching
     @Configuration(proxyBeanMethods = false)
     class CachingConfig
@@ -213,6 +235,35 @@ class TransactionalFillTest {
             assertThat(context).doesNotHaveBean(TransactionalFillModes::class.java)
             fillEntries(context, "account").assert().isEmpty()
         }
+        // 缺陷复现：自定义 FillObserver 使 fillModes 为 null 时，全局层的两个键记入 skipped，caches.[name] 的按 caches-validation 处理
+        runner.withUserConfiguration(OwnObserverConfig::class.java)
+            .withPropertyValues(
+                "cocache.defaults.cache.fill-in-transaction=allow",
+                "cocache.overrides.cache.invalidate-fills-on-rollback=true",
+            )
+            .run { context ->
+                assertThat(context).hasNotFailed()
+                val report = requireNotNull(requireNotNull(runtime(context).admin("account")).policyReport)
+                report.skipped.map { it.key }.assert().containsExactlyInAnyOrder(
+                    "cocache.defaults.cache.fill-in-transaction",
+                    "cocache.overrides.cache.invalidate-fills-on-rollback",
+                )
+            }
+        runner.withUserConfiguration(OwnObserverConfig::class.java)
+            .withPropertyValues("cocache.caches.account.fill-in-transaction=allow")
+            .run { context ->
+                assertThat(context).hasFailed()
+                context.startupFailure.assert()
+                    .hasStackTraceContaining("cocache.caches.[account].fill-in-transaction")
+            }
+        runner.withUserConfiguration(OwnObserverConfig::class.java)
+            .withPropertyValues(
+                "cocache.caches-validation=warn",
+                "cocache.caches.account.fill-in-transaction=allow",
+            )
+            .run { context ->
+                assertThat(context).hasNotFailed()
+            }
     }
 
     /**
@@ -443,6 +494,36 @@ class TransactionalFillTest {
             val (_, service) = beans(context)
             service.draft("6").assert().isEqualTo("draft")
             inspect(context, "6").remote.value.assert().isEqualTo("draft")
+        }
+    }
+
+    /**
+     * 多数据源：starter 给每个事务管理器登记监听器。内层（另一个事务管理器）的事务中读到外层未提交的行，外层回滚时失效它的填充。
+     */
+    @Test
+    fun aFillInsideAnotherManagersTransactionIsInvalidatedWhenTheOuterRollsBack() {
+        runner.withUserConfiguration(AuditConfig::class.java).run { context ->
+            val (rows, service) = beans(context)
+            val audit = TransactionTemplate(context.getBean(AuditTransactions::class.java))
+            TransactionTemplate(rows).executeWithoutResult { status ->
+                rows.write("7", "draft")
+                audit.executeWithoutResult { service.find("7").assert().isEqualTo("draft") }
+                inspect(context, "7").remote.value.assert().isEqualTo("draft")
+                status.setRollbackOnly()
+            }
+            inspect(context, "7").remote.state.assert().isEqualTo(KeyInspection.RemoteState.MISS)
+        }
+    }
+
+    /**
+     * 只有一个事务管理器时，没有用到 CoCache 的写事务不注册同步。
+     */
+    @Test
+    fun aSingleTransactionManagerCostsNothing() {
+        runner.run { context ->
+            TransactionTemplate(context.getBean(Rows::class.java)).executeWithoutResult {
+                TransactionSynchronizationManager.getSynchronizations().assert().isEmpty()
+            }
         }
     }
 

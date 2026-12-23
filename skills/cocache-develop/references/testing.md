@@ -64,7 +64,7 @@ Close every runtime after the test. `runtime.metrics(name)` exposes counters (lo
 
 ## Redis failures
 
-`HookedBackend(delegate)` (test dependency `me.ahoo.cocache:cocache-test`) switches: `failAll`, `failWrites` (writes fail with an unknown outcome), `rejectWrites` (writes throw `L1RejectedException` before reaching the store: `CacheWriteException.outcomeUnknown` is `false`), `failFill`, `failRelease`. Expected behavior:
+`HookedBackend(delegate)` (test dependency `me.ahoo.cocache:cocache-test`) switches: `failAll`, `failReads` (reads fail while writes keep working), `failWrites` (writes fail with an unknown outcome), `rejectWrites` (writes throw `L1RejectedException` before reaching the store: `CacheWriteException.outcomeUnknown` is `false`), `failFill`, `failRelease`. Expected behavior:
 
 - A `Cache` with a loader: reads degrade to the source; `invalidate` does not throw and queues a retry (`runtime.admin(name)?.pendingInvalidationCount`). Under `failAll` or `failWrites`, `put` / `putAll` do not throw either: the outcome is unknown, so they queue a compensating invalidation. Only `rejectWrites` (or `invalidate-failure: throw`) makes a `Cache.put` throw `CacheWriteException`, with `outcomeUnknown = false`. The retry runs on real time, so poll with a timeout instead of sleeping a fixed amount.
 - Reads without a source (`Store`, `VersionedStore`, `SetStore`, an externally sourced `Cache` read without a loader): `lookup` returns `Lookup.Unknown`, `get` throws `CacheReadException`, nothing is cached; with `unknownRead = ABSENT` they return `null`. Assert `cocache.reads.unknown` through `runtime.metrics(name)?.readsUnknown`.

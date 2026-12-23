@@ -29,10 +29,12 @@ import org.springframework.cache.Cache as SpringCache
  * - [evict]（`@CacheEvict`）登记到当前事务（与 [TransactionalInvalidator] 同一份登记）：提交、回滚与回滚到 savepoint 时都失效。
  *   Spring 的装饰器只在提交之后失效：同一事务内的 `@Cacheable(sync = true)` 读到未提交的行时，回滚之后它留到 `ttl`。
  * - [evictIfPresent]（`@CacheEvict(beforeInvocation = true)`）立即失效，同时登记（[CoCacheSpringCache.evictIfPresent]）。
- * - [put]（`@CachePut`）推迟到提交之后；回滚、回滚到 savepoint（只丢弃 savepoint 之后的）时丢弃。之后对同一 key 登记的失效
- *   取代它。`put(key, null)` 映射为失效，按 [evict] 登记。
- * - [clear]（`@CacheEvict(allEntries = true)`）推迟到提交之后；[invalidate]（`allEntries` 且 `beforeInvocation = true`）按
- *   Spring 的契约立即执行。两者都只清空本节点的本地副本。
+ * - [put]（`@CachePut`）推迟到提交之后；回滚、回滚到 savepoint（只丢弃 savepoint 之后的）时丢弃。提交结果未知（提交报错，
+ *   数据库却可能已经提交）时不写入，改为失效这个 key。之后对同一 key 登记的失效取代它。`put(key, null)` 映射为失效，
+ *   按 [evict] 登记。嵌套在另一个事务管理器的写事务中时同样不写入，改为失效这个 key（[TransactionalOperations.adopt]）：
+ *   值可能来自外层未提交的数据，等外层提交再写又可能覆盖更新的值。
+ * - [clear]（`@CacheEvict(allEntries = true)`）推迟到提交之后，提交结果未知时同样执行；[invalidate]（`allEntries` 且
+ *   `beforeInvocation = true`）按 Spring 的契约立即执行。两者都只清空本节点的本地副本。
  * - 读取与 [putIfAbsent] 直接委托。
  *
  * 本事务正在执行提交操作时（如 [errorHandler] 经它收到的这个装饰器补偿一次失败，包括 Spring 已经清除同步的 `afterCompletion` 中），
@@ -88,26 +90,34 @@ class TransactionAwareSpringCache(
     @Suppress("TooGenericExceptionCaught")
     override fun put(key: Any, value: Any?) {
         val operations = TransactionalOperations.active()
-        if (operations == null) {
+        val outer = if (operations == null) TransactionalOperations.enclosing() else null
+        if (operations == null && outer == null) {
             targetCache.put(key, value)
             return
         }
         if (value == null) {
-            operations.invalidate(cache, listOf(key), nullPutFailures)
+            operations?.invalidate(cache, listOf(key), nullPutFailures)
+            outer?.let {
+                it.invalidate(cache, listOf(key), nullPutFailures)
+                targetCache.put(key, null)
+            }
             return
         }
-        operations.afterCommit(cache, key) {
+        val write = Runnable {
             try {
                 targetCache.put(key, value)
             } catch (e: Exception) {
                 handle("put") { it.handleCachePutError(e.asRuntime(), this, key, value) }
             }
         }
+        operations?.afterCommit(cache, key, evictFailures, write)
+        outer?.adopt(cache, key, evictFailures, write)
     }
 
     override fun evict(key: Any) {
         val operations = TransactionalOperations.active()
         if (operations == null) {
+            TransactionalOperations.enclosing()?.invalidate(cache, listOf(key), evictFailures)
             targetCache.evict(key)
             return
         }
@@ -119,17 +129,20 @@ class TransactionAwareSpringCache(
     @Suppress("TooGenericExceptionCaught")
     override fun clear() {
         val operations = TransactionalOperations.active()
-        if (operations == null) {
+        val outer = if (operations == null) TransactionalOperations.enclosing() else null
+        if (operations == null && outer == null) {
             targetCache.clear()
             return
         }
-        operations.afterCommit(cache, null) {
+        val clear = Runnable {
             try {
                 targetCache.clear()
             } catch (e: Exception) {
                 handle("clear") { it.handleCacheClearError(e.asRuntime(), this) }
             }
         }
+        operations?.afterCommit(cache, null, evictFailures, clear)
+        outer?.adopt(cache, null, evictFailures, clear)
     }
 
     override fun invalidate(): Boolean = targetCache.invalidate()

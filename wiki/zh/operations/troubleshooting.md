@@ -64,7 +64,7 @@ description: CoCache 生产问题的处理手册：陈旧值、命中率骤降�
 - **网络**。超时意味着代理、负载均衡或 NAT 丢弃了空闲或长连接，或者 Redis 过载。
 - **`command-timeout` 太小**。心跳等待 `PONG` 的上限是 `command-timeout`（默认 2 s）。
 - **Redis Cluster 的 `pubsub` 模式**。心跳失败时与单机相同，强制订阅连接重连，新连接可能落在另一个节点上。告警 `cannot force reconnect … rely on TCP keepalive` 现在只表示类路径上的 Lettuce 缺少 CoCache 调用的内部方法：这时半开连接会持续到 TCP keepalive 发现它，期间每次心跳都清空 L2。请使用 Spring Boot 管理的 Lettuce 版本。
-- **Redis Cluster 的 `sharded` 模式**。某个频道的订阅在槽迁移或服务端退订之后没有得到 Redis 确认时，每次心跳都会清空这个频道上各缓存的 L2，直到订阅再次得到确认。期间健康检查仍是 `UP`，因为 `PING` 成功。日志：`Invalidation channel[…] unsubscribed by server (slot migration) - reset subscribers and resubscribe.` 或 `Invalidation channel[…] - subscribed on […] but slot is owned by […] - reset subscribers and resubscribe.`
+- **订阅没有得到确认**。`heartbeat.error` 为 `Unconfirmed subscriptions: …`。订阅连接断开、槽迁移或服务端退订之后，某个频道的订阅没有得到 Redis 确认：重连时 Redis 可能拒绝重新订阅（日志 `Re-subscribe failed`，如 `CROSSSLOT`、`BUSY`、`OOM`、`NOPERM`），`PING` 却照样成功。每次心跳都会清空这个频道上各缓存的 L2 并单独重新订阅它，直到得到确认。`CROSSSLOT` 在 Redis Cluster 的 `sharded` 模式下属于正常，下一次心跳即恢复；其余原因持续存在时，按 `resubscribe failed` 日志中的 Redis 应答处理。槽迁移的日志：`Invalidation channel[…] unsubscribed by server (slot migration) - reset subscribers and resubscribe.` 或 `Invalidation channel[…] - subscribed on […] but slot is owned by […] - reset subscribers and resubscribe.`
 
 **处理**。允许 `PING`，修复网络路径，或调高 `cocache.redis.command-timeout`。调高 `cocache.redis.heartbeat` 会减少重置，但会推迟发现断开的连接。发布与 Redis 故障切换期间的重置属于正常。
 
@@ -112,7 +112,7 @@ description: CoCache 生产问题的处理手册：陈旧值、命中率骤降�
 
 - Redis 恢复后再次失效被放弃的 key：`DELETE /actuator/cocache/{name}/{key}`，或者 `cache.invalidateAll(keys)`。
 - 想让调用方失败而不是重试，设置 `invalidate-failure: throw`，调用会抛出 `CacheWriteException`。权威类型的删除（`Store.delete` 与 `deleteIfMatch`、`purge`、`SetStore.clear`）与 `VersionedCache.evict` 总是抛出、从不排队：延迟地删除唯一副本可能删掉失败之后写入的值，重试的 `DEL` 会丢掉版本。见[写入时 Redis 故障](../guide/freshness.md#redis-down)。
-- 要调整重试策略，自行声明 `CacheRuntime` bean，用 `RetryPolicy(maxAttempts, initialBackoff, maxBackoff, capacity)` 构建。存在这样的 bean 时，starter 的运行时会退让。
+- 要调整重试策略，声明一个 `CacheRuntimeBuilderCustomizer` bean，用 `RetryPolicy(maxAttempts, initialBackoff, maxBackoff, capacity)` 设置它（见[定制运行时与后端](../guide/configuration.md#customizers)）。
 - 优雅停机，让退出时的重试队列尽量短。
 
 ## Redis 不可用 {#redis-down}

@@ -102,6 +102,11 @@ class ReadOnlyStoreTest {
         val present = store.getIfChanged("k", null)
         present.assert().isInstanceOf(ConditionalGet.Present::class.java)
         val digest = (present as ConditionalGet.Present).digest
+        store.getRemoteWithDigest("k").assert().isEqualTo(ConditionalGet.Present("v1", digest))
+        store.getRemoteWithDigest("missing").assert().isEqualTo(ConditionalGet.Absent)
+        store.async().getRemoteWithDigest("k").join().assert().isEqualTo(ConditionalGet.Present("v1", digest))
+        Suspending.await { store.suspending().getRemoteWithDigest("k") }.assert()
+            .isEqualTo(ConditionalGet.Present("v1", digest))
         store.getIfChanged("k", digest).assert().isEqualTo(ConditionalGet.Unchanged)
         store.getIfChanged("missing", null).assert().isEqualTo(ConditionalGet.Absent)
         store.async().get("k").join().assert().isEqualTo("v1")

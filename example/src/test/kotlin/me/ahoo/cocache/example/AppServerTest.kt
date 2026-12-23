@@ -60,7 +60,7 @@ class AppServerTest {
     lateinit var flags: FeatureFlagStore
 
     @Test
-    fun cachesWork() {
+    fun cachesWork(): Unit = runBlocking {
         val id = java.util.UUID.randomUUID().toString()
         assertThat(userCache[id]).isEqualTo(User(id, "user-$id"))
         assertThat(productCache["p-$id"]).isEqualTo("product-p-$id")
@@ -71,8 +71,8 @@ class AppServerTest {
         assertThat(joinCache["e-$id"]?.joinKey).isEqualTo("user-of-e-$id")
         // @Cacheable(sync = true)：失效后由被注解的方法回源（受 lease 保护），结果写入同一个缓存
         controller.invalidate(id)
-        assertThat(controller.getBySpring(id, "from-method")).isEqualTo(User(id, "from-method"))
-        assertThat(controller.getBySpring(id, "cached")).isEqualTo(User(id, "from-method"))
+        assertThat(controller.getBySpring(id, "from-method").block()).isEqualTo(User(id, "from-method"))
+        assertThat(controller.getBySpring(id, "cached").block()).isEqualTo(User(id, "from-method"))
         assertThat(userCache[id]).isEqualTo(User(id, "from-method"))
     }
 
@@ -80,7 +80,7 @@ class AppServerTest {
      * 权威副本：值只在 Redis 中，条件写入按摘要比较，删除同步完成。
      */
     @Test
-    fun storeWorks() {
+    fun storeWorks(): Unit = runBlocking {
         val name = "flag-" + java.util.UUID.randomUUID()
         assertThat(flagController.get(name)).isNull()
         val first = flagController.setIfMatch(name, "on", null)
