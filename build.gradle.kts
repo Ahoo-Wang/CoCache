@@ -121,16 +121,11 @@ configure(libraryProjects) {
         jvmToolchain {
             languageVersion.set(JavaLanguageVersion.of(21))
         }
-        // 与 apiVersion 一致：POM 中声明的 kotlin-stdlib 不高于用户的 Kotlin 编译器能读取的版本
-        coreLibrariesVersion = kotlinCoreLibrariesVersion
     }
     tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile> {
         compilerOptions {
             freeCompilerArgs = listOf("-Xjsr305=strict", "-jvm-default=enable")
             javaParameters = true
-            // 产物的元数据与标准库 API 固定在 Spring Boot 4 支持的最低 Kotlin 版本，用户用较老的 Kotlin 编译器与 stdlib 也能使用
-            apiVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
-            languageVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
         }
     }
     tasks.withType<JavaCompile> {
@@ -226,6 +221,25 @@ configure(libraryProjects + serverProjects) {
                     languageVersion.set(JavaLanguageVersion.of(version))
                 },
             )
+        }
+    }
+}
+
+// 产物与示例的 Kotlin 元数据、标准库 API 与字节码目标固定在 Spring Boot 4 支持的最低 Kotlin 版本（2.2）：
+// 库产物保证用户用较老的 Kotlin 编译器与 stdlib 也能使用；示例（serverProjects）同样按它编译，
+// 否则 -PtestSpringBootVersion=4.0.x 把测试运行时降到 Boot 4.0 管理的 kotlin-stdlib 2.2.x 时，
+// 用更新 Kotlin 编译器按默认版本编译的挂起函数会引用 2.2 stdlib 中不存在的运行时类
+configure(libraryProjects + serverProjects) {
+    pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
+        configure<KotlinJvmProjectExtension> {
+            // 与 apiVersion 一致：POM 中声明的 kotlin-stdlib 不高于用户的 Kotlin 编译器能读取的版本
+            coreLibrariesVersion = kotlinCoreLibrariesVersion
+        }
+        tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+            compilerOptions {
+                apiVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
+                languageVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
+            }
         }
     }
 }
