@@ -20,8 +20,8 @@ import org.springframework.transaction.PlatformTransactionManager
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 给每个事务管理器登记 [TransactionNestingListener]。应用只有一个事务管理器时监听器什么也不做：嵌套在另一个事务管理器的事务中的情形
- * 不存在，不必为每个写事务注册一个同步。
+ * 给每个事务管理器登记 [TransactionNestingListener]。应用只有一个事务管理器时监听器不记录事务：嵌套在另一个事务管理器的事务中的情形
+ * 不存在，不必为每个写事务注册一个同步；它仍然告知 CoCache 事务即将提交（[TransactionNestingListener.beforeCommit]）。
  *
  * 用 bean 后处理器，不在全部单例创建之后查找：延迟创建的事务管理器（`@Lazy`、`spring.main.lazy-initialization`）同样登记得到，
  * 也不会为了查找而提前创建它。第二个事务管理器在第一个的事务中才创建时，那个已经开始的事务没有记录，从下一个事务起生效。响应式事务管理器（它同样是 [ConfigurableTransactionManager]）的事务不绑定线程，不在此列。

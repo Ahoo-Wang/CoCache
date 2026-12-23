@@ -140,7 +140,9 @@ classpath 中有 `spring-tx` 时，starter 用 CoCache 的事务装饰器 `Trans
 
 - **提交之后失效**。在提交之前失效，并发的读取可能把旧数据缓存起来。对于 `beforeInvocation = true`，提交之后的失效会清掉驱逐与提交之间另一个实例上的读取加载的旧数据。
 - **回滚之后同样失效**。同一事务内的 `@Cacheable(sync = true)` 读取在事务中执行，可能加载到你写入但从未提交的行。Spring 的装饰器在回滚时不执行 `@CacheEvict`，这一行于是会留在 Redis 中直到 `ttl`。
-- **结果未知时失效**。提交可能抛出异常而数据库其实已经提交，例如应答到达之前连接断开，这时 Spring 可能报告结果未知。在这种情况下，写入 `@CachePut` 的值，可能缓存从未提交的行；丢弃它，旧值又可能留在缓存中直到 `ttl`。CoCache 因此失效这个 key，下一次读取加载数据库中实际的值。这取决于 Spring 报告什么：提交失败之后它也可能报告回滚，常见于 JPA，以及 JDBC 随后的回滚成功时。这时与普通回滚一样丢弃写入的值，旧值可能留到 `ttl`。`@CacheEvict` 在所有情况下都失效。
+- **结果未知时失效**。提交可能抛出异常而数据库其实已经提交，例如应答到达之前连接断开。这时 Spring 报告结果未知，或者报告回滚：JPA 加 Hibernate 总是这样，JDBC 在随后的回滚成功时这样。无论哪种，写入 `@CachePut` 的值，可能缓存从未提交的行；丢弃它，旧值又可能留在缓存中直到 `ttl`。CoCache 因此失效这个 key，下一次读取加载数据库中实际的值。提交真的失败时（如约束冲突）看起来一样，代价是多失效一次。没有尝试提交的回滚（方法抛出异常，或调用了 `setRollbackOnly`）仍然丢弃写入的值。`@CacheEvict` 在所有情况下都失效。
+
+  不用 starter 时，即使只有一个事务管理器，也要在它上面登记 `TransactionNestingListener`。否则，事务第一次用到 CoCache 是在另一个同步的 `beforeCommit` 中时（如 `@TransactionalEventListener(phase = BEFORE_COMMIT)`），CoCache 认不出已经尝试提交。
 - **后面的驱逐优先**。提交时 CoCache 先执行失效，再执行写入。对同一个 key 先 `@CachePut` 再 `@CacheEvict`，结果是 key 被驱逐；先 `@CacheEvict` 再 `@CachePut`，结果是新值。
 - **savepoint**。`NESTED` 事务（或编程式 savepoint）回滚时，丢弃 savepoint 之后登记的写入，并立即失效已登记的 key。
 
