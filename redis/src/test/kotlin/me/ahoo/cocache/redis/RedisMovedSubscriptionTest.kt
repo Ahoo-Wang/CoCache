@@ -105,11 +105,13 @@ class RedisMovedSubscriptionTest {
             try {
                 // 总是从种子刷新：种子地址一直是视图中的别名
                 val refresh = ClusterTopologyRefreshOptions.builder()
-                    .disableAllAdaptiveRefreshTriggers()
+                    .withoutAdaptiveRefresh()
                     .dynamicRefreshSources(false)
                     .build()
                 client.setOptions(
                     ClusterClientOptions.builder()
+                        // 跟随 MOVED 连接视图之外的节点：Lettuce 7.8、7.9 的默认值；6.8（Spring Boot 4.0）默认拒绝，订阅失败、报告降级
+                        .validateClusterNodeMembership(false)
                         .disconnectedBehavior(ClientOptions.DisconnectedBehavior.REJECT_COMMANDS)
                         .topologyRefreshOptions(refresh)
                         .build()
@@ -119,6 +121,15 @@ class RedisMovedSubscriptionTest {
                 client.shutdown()
             }
         }
+    }
+
+    /**
+     * 关闭自适应刷新。Lettuce 7 默认开启；6.8（Spring Boot 4.0）默认关闭，也没有关闭它的方法，因此经反射调用。
+     */
+    private fun ClusterTopologyRefreshOptions.Builder.withoutAdaptiveRefresh() = apply {
+        ClusterTopologyRefreshOptions.Builder::class.java.methods
+            .find { it.name == "disableAllAdaptiveRefreshTriggers" }
+            ?.invoke(this)
     }
 
     /**
