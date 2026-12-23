@@ -13,11 +13,18 @@
 
 package me.ahoo.cocache.redis
 
+import io.lettuce.core.RedisConnectionStateListener
 import io.lettuce.core.RedisFuture
+import io.lettuce.core.cluster.SlotHash
+import io.lettuce.core.cluster.models.partitions.Partitions
+import io.lettuce.core.cluster.models.partitions.RedisClusterNode
+import io.lettuce.core.cluster.pubsub.RedisClusterPubSubListener
+import io.lettuce.core.pubsub.RedisPubSubListener
 import io.lettuce.core.pubsub.StatefulRedisPubSubConnection
 import io.mockk.every
 import io.mockk.mockk
 import me.ahoo.cocache.api.spi.InvalidationListener
+import me.ahoo.cocache.api.spi.Keyspace
 import me.ahoo.cocache.api.spi.NodeId
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
@@ -38,13 +45,58 @@ internal fun connectionsOf(pubSub: StatefulRedisPubSubConnection<ByteArray, Byte
 }
 
 /**
- * 按方法名应答的代理，未列出的方法抛出 [UnsupportedOperationException]。
+ * 按方法名应答的代理，未列出的方法抛出 [UnsupportedOperationException]。连接的 `addListener` 有两种：连接状态的监听器
+ * （[RedisConnectionStateListener]）直接忽略（断线由 `RedisResubscribeTest` 在真实的连接上检验），只有 Pub/Sub 的监听器交给 [answers]。
  */
 internal inline fun <reified T> stub(vararg answers: Pair<String, (Array<out Any?>) -> Any?>): T {
     val byName = answers.toMap()
     return proxy { method, args ->
+        if (method.name == "addListener" && args.firstOrNull() is RedisConnectionStateListener) {
+            return@proxy null
+        }
         val answer = byName[method.name] ?: throw UnsupportedOperationException(method.name)
         answer(args)
+    }
+}
+
+/**
+ * 集群订阅连接的桩中，各节点连接（以端口区分）自己的监听器。
+ */
+internal class NodeListeners {
+    private val byPort = HashMap<Int, MutableList<RedisPubSubListener<ByteArray, ByteArray>>>()
+    private var cluster: RedisClusterPubSubListener<ByteArray, ByteArray>? = null
+
+    /**
+     * 登记集群的监听器，供 [confirmByOwner] 使用。
+     */
+    fun addCluster(listener: Any?): Any? {
+        @Suppress("UNCHECKED_CAST")
+        cluster = listener as RedisClusterPubSubListener<ByteArray, ByteArray>
+        return null
+    }
+
+    /**
+     * [keyspace] 的频道由 [partitions] 中它的所属主节点确认。
+     */
+    fun confirmByOwner(partitions: Partitions, keyspace: Keyspace) {
+        val channel = RedisInvalidationChannel.channelOf(keyspace).toByteArray()
+        confirm(requireNotNull(cluster), partitions.getMasterBySlot(SlotHash.getSlot(channel)), channel)
+    }
+
+    fun add(port: Int, listener: Any?): Any? {
+        @Suppress("UNCHECKED_CAST")
+        byPort.getOrPut(port) { ArrayList() }.add(listener as RedisPubSubListener<ByteArray, ByteArray>)
+        return null
+    }
+
+    fun clear() = byPort.clear()
+
+    /**
+     * [node] 的连接确认了 [channel]：同 Lettuce，先回调集群的监听器 [cluster]，再回调这条连接自己的。
+     */
+    fun confirm(cluster: RedisClusterPubSubListener<ByteArray, ByteArray>, node: RedisClusterNode, channel: ByteArray) {
+        cluster.ssubscribed(node, channel, 1)
+        byPort[node.uri.port].orEmpty().toList().forEach { it.ssubscribed(channel, 1) }
     }
 }
 

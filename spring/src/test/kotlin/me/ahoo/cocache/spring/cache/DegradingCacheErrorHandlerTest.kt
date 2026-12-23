@@ -17,10 +17,14 @@ import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.Logger
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.core.read.ListAppender
+import me.ahoo.cocache.api.CacheReadException
 import me.ahoo.cocache.core.CacheRuntime
+import me.ahoo.cocache.core.SourceLoadRejectedException
+import me.ahoo.cocache.core.SourceLoadTimeoutException
 import me.ahoo.cocache.core.cacheSpec
 import me.ahoo.cocache.core.codec.StringCodec
 import me.ahoo.cocache.core.memory.InMemoryBackend
+import me.ahoo.cocache.core.policy.LoadPolicy
 import me.ahoo.cocache.spring.tx.TransactionAwareSpringCacheManager
 import me.ahoo.test.asserts.assert
 import org.junit.jupiter.api.AfterEach
@@ -29,6 +33,7 @@ import org.slf4j.LoggerFactory
 import org.springframework.cache.concurrent.ConcurrentMapCache
 import org.springframework.cache.interceptor.CacheErrorHandler
 import org.springframework.cache.interceptor.SimpleCacheErrorHandler
+import java.util.concurrent.CompletionException
 import java.util.concurrent.CopyOnWriteArrayList
 import org.springframework.cache.Cache as SpringCache
 
@@ -49,7 +54,7 @@ class DegradingCacheErrorHandlerTest {
     private val other = ConcurrentMapCache("other")
     private val delegate = RecordingErrorHandler()
     private val handler = DegradingCacheErrorHandler(delegate)
-    private val failure = IllegalStateException("remote down")
+    private val failure = CacheReadException("user", "read", IllegalStateException("remote down"))
 
     @AfterEach
     fun destroy() {
@@ -102,6 +107,28 @@ class DegradingCacheErrorHandlerTest {
         )
     }
 
+    /**
+     * 读取时不是 L1 故障的失败交给原来的处理器：放行回源被拒绝与超时，Spring 就会绕过 `load-max-concurrent` 与 `load-timeout`
+     * 直接执行方法。异步读取包装过的 L1 故障照常放行。
+     */
+    @Test
+    fun onlyRemoteReadFailuresOfCoCacheCachesDegrade() {
+        val policy = LoadPolicy(maxConcurrent = 1)
+        listOf(
+            SourceLoadRejectedException("user", policy),
+            SourceLoadTimeoutException("user", policy.timeout),
+            IllegalArgumentException("bad key"),
+            CompletionException(SourceLoadRejectedException("user", policy)),
+            // 方法体读取另一个缓存失败：是方法自己的失败
+            CacheReadException("session", "read", IllegalStateException("remote down")),
+        ).forEach { handler.handleCacheGetError(it, cocache, "k") }
+        delegate.events.assert().hasSize(5).containsOnly("get:user:k")
+
+        delegate.events.clear()
+        handler.handleCacheGetError(CompletionException(failure), cocache, "k")
+        delegate.events.assert().isEmpty()
+    }
+
     @Test
     fun defaultDelegateIsSpringsSimpleHandler() {
         val default = DegradingCacheErrorHandler()
@@ -115,7 +142,7 @@ class DegradingCacheErrorHandlerTest {
         val logs = captureLogs(Level.DEBUG) { handler.handleCacheGetError(failure, cocache, "k") }
         val warning = logs.single { it.level == Level.WARN }
         warning.formattedMessage.assert().contains("Cache[user]", "read failed")
-        warning.throwableProxy?.message.assert().isEqualTo("remote down")
+        warning.throwableProxy?.message.assert().isEqualTo(failure.message)
         logs.assert().hasSize(1)
     }
 

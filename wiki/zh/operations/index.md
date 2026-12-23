@@ -203,7 +203,7 @@ ACL SETUSER cocache on >change-me ~cocache:* &cocache:inv:* &cocache:!probe:* +@
 | 创建缓存 | 对 key 前缀的一次读取探测，代替发布探测 | `EVALSHA_RO`，然后 `EVAL_RO` | 上面的全部命令，逐条确认 |
 | 创建与关闭缓存 | 对 `{keyPrefix}inv:{namespace}` 的 `SUBSCRIBE` / `UNSUBSCRIBE`（`sharded` 模式下为 `SSUBSCRIBE` / `SUNSUBSCRIBE`，Redis Cluster 中 slot 的主节点变化时再次发出） | 普通命令 | — |
 | 每个 `heartbeat` | 订阅连接与命令连接上的 `PING` | 普通命令 | — |
-| 连接与每次重连 | Lettuce 的握手：`HELLO`（或 `AUTH`，RESP2 下另有 `CLIENT SETNAME`）、`CLIENT SETINFO`，数据库不是 0 时 `SELECT`；之后重新订阅。重连时 CoCache 不发出别的命令：重新订阅的确认只在本地清空 L2 | 普通命令 | — |
+| 连接与每次重连 | Lettuce 的握手：`HELLO`（或 `AUTH`，RESP2 下另有 `CLIENT SETNAME`）、`CLIENT SETINFO`，数据库不是 0 时 `SELECT`；之后重新订阅。重连时 CoCache 不发出别的命令：重新订阅的确认只在本地清空 L2。重新订阅被拒绝的频道由之后的心跳逐个重新订阅 | 普通命令 | — |
 | 启动时（starter） | `INFO memory`，供[驱逐检查](#maxmemory-policy)使用 | 普通命令 | — |
 
 `EVAL_RO` 与 `EVAL` 一样缓存脚本，脚本缓存丢失（故障切换、重启）时不需要 `SCRIPT` 权限。只读缓存从不发出 `EVALSHA`、`EVAL`、`PUBLISH`、写命令，也不执行原子广播探测。

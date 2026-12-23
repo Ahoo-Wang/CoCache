@@ -27,7 +27,8 @@ import me.ahoo.cocache.api.Cache
  *   登记之前、经 [TransactionAwareSpringCache] 推迟的同一 key 的 `put` 被取代，提交之后不再写入。
  * - 回滚或提交结果未知时同样失效（在 `afterCompletion` 中）：同步 API 的 loader 在调用方线程上参与事务，
  *   事务内的读穿透可能已经把未提交的数据写入 L1。多余的失效无害。
- * - 嵌套的新事务（`REQUIRES_NEW`）在各自结束之后失效。
+ * - 嵌套的新事务（`REQUIRES_NEW`）在各自结束之后失效。内外两个事务属于不同的事务管理器时，内层登记的失效在外层结束之后再执行一次：
+ *   只在内层提交之后失效仍早于外层的提交（需要 [TransactionNestingListener]，starter 自动登记）。
  * - 回滚到 savepoint（`NESTED`）时立即失效到目前为止登记的全部 key，登记保留，事务结束时照常再失效一次：
  *   Spring 此时不调用 `afterCompletion`，外层之后提交时报告 `STATUS_COMMITTED`，嵌套段内写入 L1 的未提交数据
  *   否则在外层结束之前对全集群（包括外层事务自己）可见。这里的失效不抛出（失败只记录日志），否则 Spring 会跳过数据库的回滚。
@@ -60,6 +61,7 @@ class TransactionalInvalidator {
         }
         val operations = TransactionalOperations.active()
         if (operations == null) {
+            TransactionalOperations.enclosing()?.invalidate(cache, keys, onFailure = null)
             cache.invalidateAll(keys)
             return
         }
@@ -76,6 +78,7 @@ class TransactionalInvalidator {
         key: K,
         onFailure: InvalidationFailureHandler? = null,
     ) {
-        TransactionalOperations.active()?.invalidateAfterTransaction(cache, key, onFailure)
+        val operations = TransactionalOperations.active() ?: TransactionalOperations.enclosing()
+        operations?.invalidateAfterTransaction(cache, key, onFailure)
     }
 }

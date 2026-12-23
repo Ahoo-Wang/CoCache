@@ -130,11 +130,7 @@ class ReadOnlyAclTest {
                         members["k"].assert().isEqualTo(setOf("a", "b"))
                         assertAclLogEmpty()
 
-                        // Sharded 模式在 Redis Cluster 上：强制断开节点的订阅连接之后，这里看不到重新订阅的确认，以默认权限的用户同样如此
-                        // （与只读无关，单独跟进）；其余组合都检验重连
-                        if (mode != RedisChannelMode.SHARDED || !RedisTestSupport.isCluster) {
-                            hearsWritesAfterAForcedReconnect(readerBackend, docs, store)
-                        }
+                        hearsWritesAfterAForcedReconnect(readerBackend, docs, store)
                         docs.delete("k")
                         awaitCondition("the reader hears the delete") { store["k"] == null }
                         // 强制断开订阅连接之后，落在断开的连接上的那一拍心跳记下失败，下一拍（200 ms 之后）成功才清除：等待恢复，

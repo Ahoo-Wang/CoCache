@@ -203,7 +203,7 @@ What a read-only cache sends to Redis:
 | Creating the cache | a read probe on the key prefix, instead of the publish probe | `EVALSHA_RO`, then `EVAL_RO` | every command above, to check each one |
 | Creating and closing the cache | `SUBSCRIBE` / `UNSUBSCRIBE` (`SSUBSCRIBE` / `SUNSUBSCRIBE` in `sharded` mode, again when a slot's primary changes on Redis Cluster) to `{keyPrefix}inv:{namespace}` | plain | — |
 | Every `heartbeat` | `PING` on the subscription connection and on the command connections | plain | — |
-| Connecting and every reconnect | Lettuce's handshake: `HELLO` (or `AUTH`, and `CLIENT SETNAME` on RESP2), `CLIENT SETINFO`, `SELECT` when the database isn't 0; then the subscriptions again. CoCache sends nothing else on a reconnect: the resubscription's acknowledgement clears L2 locally | plain | — |
+| Connecting and every reconnect | Lettuce's handshake: `HELLO` (or `AUTH`, and `CLIENT SETNAME` on RESP2), `CLIENT SETINFO`, `SELECT` when the database isn't 0; then the subscriptions again. CoCache sends nothing else on a reconnect: the resubscription's acknowledgement clears L2 locally. Channels whose resubscription was refused are subscribed again one by one by the following heartbeats | plain | — |
 | Startup, with the starter | `INFO memory` for the [eviction check](#maxmemory-policy) | plain | — |
 
 `EVAL_RO` caches the script like `EVAL`, so a lost script cache (failover, restart) needs no `SCRIPT` permission. A read-only cache never sends `EVALSHA`, `EVAL`, `PUBLISH`, a write command or the atomic-broadcast probe.

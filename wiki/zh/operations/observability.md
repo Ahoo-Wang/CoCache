@@ -75,7 +75,7 @@ L2 命中计数**默认关闭**：它给每次 L2 命中（最热的路径）加
 | `cocache.invalidation.retries` | counter | 失败失效的重试次数 |
 | `cocache.invalidations.dropped` | counter | 重试耗尽、重试队列已满或关闭时被放弃的失效。L1 中仍是旧值 |
 | `cocache.invalidations.received` | counter | 来自其它实例或外部写入方的失效消息（按消息计，一条消息可能包含多个 key），消息生效之后才计数：计数增加时，它的 key 的本地副本已经淘汰 |
-| `cocache.resets` | counter | 因为消息可能已丢失而清空整个 L2 的次数：每次得到确认的（重新）订阅（包括启动时的第一次，以及缓存自己订阅本实例已订阅的频道）、每次心跳失败、其频道上每个读不懂的帧，以及 `sharded` 模式下每次因 slot 迁移而失去的订阅（并且在重新得到确认之前的每次心跳） |
+| `cocache.resets` | counter | 因为消息可能已丢失而清空整个 L2 的次数：每次得到确认的（重新）订阅（包括启动时的第一次，以及缓存自己订阅本实例已订阅的频道）、每次心跳失败、其频道上每个读不懂的帧、`sharded` 模式下每次因 slot 迁移而失去的订阅，以及其频道的订阅没有得到确认期间的每次心跳 |
 | `cocache.ttl.clamped` | counter | 长于 `cocache.overrides.cache.ttl`、改按这个覆盖值写入的按调用寿命（`ttlOf` 的结果，`put(key, value, ttl)` 与 `putAll(entries, ttl)` 的 `ttl`）。每个缓存第一次钳制时记录告警。见[各层能设置什么](../guide/configuration.md#field-layers) |
 | `cocache.local.size` | gauge | 本实例 L2 中的条目数（估计值） |
 
@@ -132,7 +132,7 @@ starter 注册健康检查 `cocache`（bean `cocacheHealthIndicator`）。它只
 
 | 状态 | 条件 |
 |------|------|
-| `DOWN` | Redis 订阅连接最近一次心跳失败。其它实例的失效可能丢失，本实例的 L2 已被清空。L1 可能仍然可用 |
+| `DOWN` | Redis 订阅连接最近一次心跳失败，或某个频道的订阅没有得到确认（`Unconfirmed subscriptions: …`）。其它实例的失效可能丢失，L2 已被清空：心跳失败时是全部缓存，否则是未确认频道上的缓存。L1 可能仍然可用 |
 | `UP` | 其它情况，包括失效正在重试、命令连接的心跳失败时 |
 
 `GET /actuator/health/cocache`（`management.endpoint.health.show-details` 允许展示详情时）：
@@ -337,7 +337,8 @@ logger 都在 `me.ahoo.cocache` 下。值得告警或放进看板的日志：
 | `WARN` | `Command connection[…] - cannot force reconnect, rely on TCP keepalive.` | CoCache 无法断开失败的命令连接，依赖 TCP keepalive |
 | `WARN` | `Invalidation channel[…] unsubscribed by server (slot migration) - reset subscribers and resubscribe.` | `sharded` 模式下 slot 发生迁移。resharding 期间属正常 |
 | `WARN` | `Invalidation channel[…] - subscribed on […] but slot is owned by […] - reset subscribers and resubscribe.` | `sharded` 模式下心跳发现了故障切换 |
-| `WARN` | `Invalidation channel[…] - resubscribe failed, retry on next heartbeat.` | 重新订阅失败，下次心跳重试 |
+| `WARN` | `Invalidation channel[…] - resubscribe failed, retry on next heartbeat: …` | 重新订阅被 Redis 或 Lettuce 拒绝，原因在行尾，下次心跳重试 |
+| `WARN` | `Invalidation channels[…] - subscribed on a connection this node does not watch, the client's topology view may be outdated - reset subscribers and resubscribe.` | `sharded` 模式下，槽迁到了客户端拓扑视图中还没有的节点或地址。失效照常收到，但每次心跳都会清空这些频道的 L2 副本。下一次拓扑刷新之后停止；一直不停时，为你传入的 `RedisClusterClient` 启用拓扑刷新 |
 | `WARN` | `Invalidation channel[…] - subscribe acknowledgement not received in …` | Redis 没有在 `command-timeout` 内确认订阅 |
 | `WARN` | `Unreadable invalidation frame on channel[…] - reset subscribers.` | CoCache 的频道上出现了本版本读不懂的帧：有人在那里发布了非 CoCache 消息，或更新的 CoCache 发出了本版本不认识的帧类型。该频道上的每个缓存清空 L2，代价是重新加载。见[外部失效](./troubleshooting.md#external-invalidation) |
 | `WARN` | `Cache[…] - key[…] - remote … failed, degrading.` | Redis 读取、填充、释放或回收失败，本次读取改为回源 |

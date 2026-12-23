@@ -23,6 +23,7 @@ import me.ahoo.cocache.api.CacheReadException
 import me.ahoo.cocache.api.spi.CoherenceBackend
 import me.ahoo.cocache.core.CacheRuntime
 import me.ahoo.cocache.core.CacheSpec
+import me.ahoo.cocache.core.SourceLoadRejectedException
 import me.ahoo.cocache.core.cacheSpec
 import me.ahoo.cocache.core.codec.StringCodec
 import me.ahoo.cocache.core.memory.InMemoryBackend
@@ -36,6 +37,7 @@ import me.ahoo.test.asserts.assert
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.slf4j.LoggerFactory
+import org.springframework.aop.framework.AopProxyUtils
 import org.springframework.beans.factory.SmartInitializingSingleton
 import org.springframework.boot.autoconfigure.AutoConfigurations
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
@@ -58,7 +60,11 @@ import org.springframework.transaction.annotation.EnableTransactionManagement
 import org.springframework.transaction.support.AbstractPlatformTransactionManager
 import org.springframework.transaction.support.DefaultTransactionStatus
 import org.springframework.transaction.support.TransactionTemplate
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.springframework.cache.Cache as SpringCache
 
 /**
@@ -107,6 +113,21 @@ class TransactionalCacheTest {
 
         @Cacheable(cacheNames = ["profile"], key = "#id", sync = true)
         open fun synced(id: String): String = "profile-$id"
+
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val slowCalls = AtomicInteger()
+
+        /**
+         * 占住回源许可，直到 [release]。
+         */
+        @Cacheable(cacheNames = ["profile"], key = "#id", sync = true)
+        open fun slow(id: String): String {
+            slowCalls.incrementAndGet()
+            started.countDown()
+            release.await(30, TimeUnit.SECONDS)
+            return "profile-$id"
+        }
     }
 
     @EnableCaching
@@ -345,6 +366,35 @@ class TransactionalCacheTest {
                 backend.failAll = false
                 recording.events.assert().isEmpty()
             }
+    }
+
+    /**
+     * 缺陷复现：Spring 对 `sync = true` 的读取同样调用处理器，处理器不抛出就直接执行方法。回源被拒绝（`load-max-concurrent`）不是 L1 故障，
+     * 不能放行，否则并发上限形同虚设：Redis 故障期间，正需要它保护数据源。
+     */
+    @Test
+    fun degradeOnErrorKeepsTheLoadConcurrencyLimit() {
+        runner.withUserConfiguration(FaultConfig::class.java).withPropertyValues(
+            "cocache.spring-cache.degrade-on-error=true",
+            "cocache.caches.profile.load-max-concurrent=1",
+            "cocache.caches.profile.load-acquire-timeout=20ms"
+        ).run { context ->
+            assertThat(context).hasNotFailed()
+            val reader = context.getBean(ProfileReader::class.java)
+            // 代理没有目标对象的字段
+            val target = AopProxyUtils.getSingletonTarget(reader) as ProfileReader
+            context.getBean(HookedBackend::class.java).failAll = true
+            val holder = CompletableFuture.supplyAsync { reader.slow("1") }
+            try {
+                target.started.await(30, TimeUnit.SECONDS).assert().isTrue()
+                runCatching { reader.slow("2") }.exceptionOrNull()
+                    .assert().isInstanceOf(SourceLoadRejectedException::class.java)
+                target.slowCalls.get().assert().isEqualTo(1)
+            } finally {
+                target.release.countDown()
+            }
+            holder.join().assert().isEqualTo("profile-1")
+        }
     }
 
     @Test

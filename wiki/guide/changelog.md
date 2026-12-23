@@ -5,6 +5,28 @@ description: Release history and notable changes for CoCache.
 
 # Changelog
 
+## Unreleased {#unreleased}
+
+### Fix: load permits are no longer lost under overload {#unreleased-load-permits}
+
+- With `load-max-concurrent` set, a permit handed to a waiting load at the moment its `load-acquire-timeout` expired was lost for good. Under sustained overload the permits leaked one by one until every load on that cache was rejected, also after the overload had passed, and only a restart helped. A permit that arrives together with the timeout now counts as acquired, and one that arrives together with a cancellation is returned.
+
+### Fix: a refused resubscription no longer leaves an instance deaf to invalidations {#unreleased-resubscribe}
+
+- After the subscription connection drops, Lettuce resubscribes all of its channels with one command and only logs a refusal. The connection then answered `PING` without any subscription, so the instance missed every later invalidation while health stayed `UP`. On Redis Cluster in `sharded` mode this happened on every reconnect of a node connection that carries two or more channels in different slots (`CROSSSLOT`). In the default `pubsub` mode it needed a refusal at that moment, such as `BUSY` during a long-running script. Every channel of a dropped connection now counts as unconfirmed until Redis confirms it: each heartbeat that gets a `PONG` clears its L2 copies and subscribes it again on its own.
+- The same happened in `sharded` mode when Lettuce followed a `MOVED` reply over a connection that CoCache didn't watch: to a master that had just joined the cluster, or to an address other than the one in the client's topology view (for example with `cluster-announce-hostname`, while `MOVED` still names the IP). Once that connection dropped, or a topology refresh closed it, its channels stayed deaf. The heartbeat now resubscribes these channels until a connection that it watches confirms them.
+- `/actuator/health/cocache` reports `DOWN` with `Unconfirmed subscriptions: …` meanwhile, now in `pubsub` mode too. The message was `Unconfirmed sharded subscriptions: …`.
+
+### Fix: `degrade-on-error` no longer bypasses the load limits {#unreleased-degrade-on-error}
+
+- With `cocache.spring-cache.degrade-on-error: true`, `DegradingCacheErrorHandler` let every read failure on a CoCache cache through, and Spring then ran the method. For `@Cacheable(sync = true)` that included loads rejected by `load-max-concurrent` and loads that hit `load-timeout`, so the source lost its protection during a Redis outage. Only the cache's own Redis read failures (`CacheReadException`) degrade now. Other read failures, including an invalid key, a failing declared loader, or a method body that failed to read another cache, go to the handler you had before, as they do without the property.
+- A read without a source (a `Store`, or an externally sourced `Cache` without a loader) no longer inherits the failure of another caller's load it was merged with. When that load fails, is rejected, or takes longer than `load-timeout`, the read asks Redis itself instead of throwing the load's exception.
+
+### Fix: nested transactions of several transaction managers {#unreleased-nested-managers}
+
+- A transaction that starts inside a read-write transaction of another transaction manager sees the outer transaction's uncommitted data, but its cache work ended with the inner transaction. After an outer rollback, uncommitted values stayed in Redis until `ttl`, and an invalidation could run before the outer commit and be undone by a concurrent read. Invalidations now run again after the outer transaction ends, loads are invalidated when it rolls back, and a `@CachePut` in the inner transaction invalidates its key instead of writing a value that may come from uncommitted data. The starter wires this for all transaction managers in the application context, and does nothing when there is only one. See [invalidating inside a transaction](./freshness.md#transactions).
+- New public API: `TransactionNestingListener` in `cocache-spring`, for applications without the starter.
+
 ## v8.3.0 (Current) {#v8-3-0}
 
 **Module Group:** `me.ahoo.cocache` · Released 2026-12-15 · Minor release adding `Store.getRemoteWithDigest` / `ConditionalGet.Current<V>` and `CacheFailures.recoverTransient` / `recoverTransientCompose`, stopping internal BOM leaks from published library metadata, and bundling fixes across core, Redis, Spring Boot starter, example, docs, and dependencies (#1045–#1060). Backward-compatible API additions only; wire format and channels are unchanged, so 8.3.0 instances can share Redis with 8.2.x, 8.1.x, and 8.0.x instances and be upgraded one at a time.

@@ -303,14 +303,20 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
         // 先于本次读取发生的失效此时必已递增戳：不接受开始于这些失效之前的共享加载（读己之写）
         val observed = stamps.current(storageKey)
         val hasSource = source != null
-        val loaded = flights.executeSuspending(storageKey, scope) { loadThrough(key, storageKey, source).ownedBy(fill) }
+        val rejects = rejectedFailures(hasSource)
+        val loaded = flights.executeSuspending(
+            storageKey,
+            scope,
+            rejects
+        ) { loadThrough(key, storageKey, source).ownedBy(fill) }
         if (loaded.stamp >= observed && usable(loaded, hasSource, fill)) {
             return loaded.entry
         }
         // 新一轮加载必然开始于上一轮结束之后（SingleFlight 先注销、再发布），因此至多重试一次
         val retried = flights.executeSuspending(
             storageKey,
-            scope
+            scope,
+            rejects
         ) { loadThrough(key, storageKey, source).ownedBy(fill) }
         if (usable(retried, hasSource, fill)) {
             return retried.entry
@@ -356,6 +362,15 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
         }
         return entry is Unanswered && readFailure == ReadFailureMode.THROW
     }
+
+    /**
+     * 合并规则的失败部分（RFC 0005 §4.1）：没有数据源的调用方不接受别的调用方回源的失败，包括等待它超过 `load.timeout`、它被拒绝：
+     * 这次读取不回源，只要 L1 的答案，自己读一次 L1 就能得到。接受的只有 L1 的失败（[CacheReadException]）：自己读也只会得到它。
+     * 带数据源的调用方接受全部失败（`null`）。
+     */
+    private fun rejectedFailures(
+        hasSource: Boolean
+    ): ((Throwable) -> Boolean)? = if (hasSource) null else NOT_A_READ_FAILURE
 
     /**
      * 一次受 lease 与失效戳保护的加载，在 SingleFlight 注册之后执行。
@@ -1066,7 +1081,7 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
         fill: FillScope?
     ): Map<String, LocalEntry<V>> {
         val observed = pending.keys.associateWith { stamps.current(it) }
-        val loaded = flights.executeAllOutcomes(pending.keys, scope) { led ->
+        val loaded = flights.executeAllOutcomes(pending.keys, scope, rejectedFailures(source != null)) { led ->
             val outcome = loadAllThrough(led.associateWith { pending.getValue(it).first() }, source)
             if (fill == null) outcome else outcome.mapValues { it.ownedBy(fill) }
         }
@@ -1803,6 +1818,11 @@ internal abstract class CoherentEngine<K : Any, V : Any>(
     private companion object {
         val INITIAL_BACKOFF_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(2)
         val MAX_BACKOFF_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(50)
+
+        /**
+         * 没有数据源的调用方不接受的失败（[rejectedFailures]）。
+         */
+        val NOT_A_READ_FAILURE: (Throwable) -> Boolean = { it !is CacheReadException }
 
         fun nextBackoff(backoff: Long): Long = minOf(backoff * 2, MAX_BACKOFF_NANOS)
 

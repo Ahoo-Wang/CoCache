@@ -79,7 +79,7 @@ class CoCacheSpringCacheAutoConfiguration {
     /**
      * `cocache.spring-cache.degrade-on-error=true`：缓存通知（[CacheAspectSupport]）改用 [DegradingCacheErrorHandler]，
      * 原来的处理器（`CachingConfigurer.errorHandler()` 给出的，或 Spring 默认的 [SimpleCacheErrorHandler]）处理其它缓存，
-     * 以及 CoCache 缓存的失效与清空失败。
+     * 以及 CoCache 缓存的失效与清空失败、不是 L1 故障的读取失败（如回源被拒绝）。
      *
      * 在全部单例创建之后替换：缓存通知的处理器由 `CachingConfigurer` 延迟解析，提前取得会提前创建它。
      * 已经是 [DegradingCacheErrorHandler] 的（应用自己配置了）不再包装。

@@ -193,7 +193,21 @@ internal class SingleFlight<K : Any, R : Any>(
      *   直接执行 [block]。其余失败（含 [block] 自己抛出的 `CancellationException`）与结果一样交给全部等待者。
      * - 同线程对同一 key 的重入快速失败。
      */
-    suspend fun executeSuspending(key: K, scope: CoroutineScope, block: suspend () -> R): R {
+    suspend fun executeSuspending(key: K, scope: CoroutineScope, block: suspend () -> R): R =
+        executeSuspending(key, scope, null, block)
+
+    /**
+     * 同 [executeSuspending]，但本调用作为跟随者时不接受 [rejects] 为 `true` 的失败（含等待超时，[onTimeout]），与 leader 被中断时一样
+     * 自行运行：重新注册一次，仍合并到这样的失败时绕过 SingleFlight 直接执行 [block]。本调用自己领头时的失败，以及等待期间自己被取消，
+     * 不经 [rejects]。
+     */
+    @Suppress("TooGenericExceptionCaught")
+    suspend fun executeSuspending(
+        key: K,
+        scope: CoroutineScope,
+        rejects: ((Throwable) -> Boolean)?,
+        block: suspend () -> R
+    ): R {
         val mode = coroutineContext[ExecutionMode]
         val owner = if (mode?.inline == true) Thread.currentThread() else null
         // 注册之前先查本线程是否正在为这个 key 回源（#1000）：原加载超过上限、被别的调用方接管并完成之后，这个 key 已没有登记的调用，
@@ -211,7 +225,10 @@ internal class SingleFlight<K : Any, R : Any>(
             }
             try {
                 return awaitFollower(existing)
-            } catch (_: LeaderInterruptedException) {
+            } catch (e: Throwable) {
+                if (!runsItself(e, rejects)) {
+                    throw e
+                }
                 if (retried) {
                     return block()
                 }
@@ -219,6 +236,12 @@ internal class SingleFlight<K : Any, R : Any>(
             }
         }
     }
+
+    /**
+     * 跟随者不接受失败 [error]，应当自行运行：leader 被中断或取消，或调用方不接受（[rejects]）。跟随者自己被取消时总是交出取消。
+     */
+    private suspend fun runsItself(error: Throwable, rejects: ((Throwable) -> Boolean)?): Boolean =
+        error is LeaderInterruptedException || (rejects != null && coroutineContext.isActive && rejects(error))
 
     /**
      * 本调用注册成功，作为 leader 执行 [block]：先注销、再发布。
@@ -308,10 +331,21 @@ internal class SingleFlight<K : Any, R : Any>(
      * 同 [executeAllSuspending]，但 [block] 可以逐 key 报告成功与失败（[BatchOutcome]）：成功的 key 照常发布给合并到它们的等待者，
      * 失败的 key 只向等待该 key 的调用方失败，不牵连同批中健康的 key；最后把第一个失败抛给本次批量调用方。
      */
+    suspend fun executeAllOutcomes(
+        keys: Collection<K>,
+        scope: CoroutineScope,
+        block: suspend (List<K>) -> BatchOutcome<K, R>
+    ): Map<K, R> = executeAllOutcomes(keys, scope, null, block)
+
+    /**
+     * 同 [executeAllOutcomes]，但不接受合并到的 key 上 [rejects] 为 `true` 的失败：与 leader 被中断时一样，结果中不含那个 key，
+     * 调用方改走单 key 路径。
+     */
     @Suppress("TooGenericExceptionCaught")
     suspend fun executeAllOutcomes(
         keys: Collection<K>,
         scope: CoroutineScope,
+        rejects: ((Throwable) -> Boolean)?,
         block: suspend (List<K>) -> BatchOutcome<K, R>
     ): Map<K, R> {
         val mode = coroutineContext[ExecutionMode]
@@ -368,14 +402,29 @@ internal class SingleFlight<K : Any, R : Any>(
                 }
             }
         }
+        awaitJoined(joined, rejects, results)
+        return results
+    }
+
+    /**
+     * 批量调用合并到的 key：结果记入 [results]。合并规则：合并到的 leader 被中断或取消，或调用方不接受它的失败（[rejects]）时，
+     * 结果中不含这个 key，调用方改走单 key 路径。
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun awaitJoined(
+        joined: Map<K, Call<R>>,
+        rejects: ((Throwable) -> Boolean)?,
+        results: MutableMap<K, R>
+    ) {
         for ((key, call) in joined) {
             try {
                 results[key] = awaitFollower(call)
-            } catch (_: LeaderInterruptedException) {
-                // 合并规则：合并到的 leader 被中断或取消，结果中不含这个 key，调用方改走单 key 路径
+            } catch (e: Throwable) {
+                if (!runsItself(e, rejects)) {
+                    throw e
+                }
             }
         }
-        return results
     }
 
     /**
