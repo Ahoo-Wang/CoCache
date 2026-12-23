@@ -89,6 +89,9 @@ class CoCacheSkillsValidatorTest(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assert_error("runtime content references a parent path")
+        with self.subTest(boundary="no-way-back"):
+            path.write_text(original.replace("issues/new?template=skill.yml", "issues"), encoding="utf-8")
+            self.assert_error("must say where to report that the Skill is wrong")
         with self.subTest(boundary="linked-skill-directory"):
             path.write_text(original, encoding="utf-8")
             skill_dir = path.parent

@@ -7,8 +7,8 @@ Spring wiring code. It is the normative design and lists the invariants that eve
 
 ## Requirements and issues
 
-- Every change starts from an issue. Use the **Bug Report** or **Feature Request** form. A feature
-  request must state its acceptance criteria.
+- Every change starts from an issue. Use the **Bug Report** or **Feature Request** form, or
+  **A skill is wrong** for an installed agent skill. A feature request must state its acceptance criteria.
 - Report security vulnerabilities privately. See [SECURITY.md](SECURITY.md).
 
 ## Branching model

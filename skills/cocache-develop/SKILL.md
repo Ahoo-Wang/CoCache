@@ -83,3 +83,7 @@ Then find every writer of the cached data that does not go through those calls (
 ## Completion
 
 Report: the resolved CoCache version; changed files and the behavior each change protects; exact test commands and results (including whether they ran on `cocache.backend=memory`, an `InMemoryBackend` runtime, or real Redis); any configuration that must match across instances; and every gap that only staging or production evidence can close. Docs: https://cocache.ahoo.me/guide/ (choosing a type: https://cocache.ahoo.me/guide/caches#types; operations: https://cocache.ahoo.me/operations/).
+
+## When this skill is wrong
+
+Where this skill disagrees with the source of the version in use, follow the source and say so. A warning here stands although the source allows what it warns of. If the application is on CoCache 8.x and the plugin `ahoo-cocache-skills` is up to date, offer to report it for the user: an issue titled `[Skill] cocache-develop: <the sentence, shortened>` at https://github.com/Ahoo-Wang/CoCache/issues/new?template=skill.yml, with what is right, what shows it and the version, and nothing of their application. File it only when they agree.

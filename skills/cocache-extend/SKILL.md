@@ -55,3 +55,7 @@ Read the failing test in the pinned `cocache-test` sources, name the protocol ob
 ## Completion
 
 Report: pinned CoCache version; the store primitives used for each state transition; the `atomicBroadcast` decision, the declared capabilities and the reset signal; exact TCK commands and per-suite, per-mode results; documented limits (durability, failover, unsupported modes); and anything only an environment test can prove. Extending docs: https://cocache.ahoo.me/architecture/extending.
+
+## When this skill is wrong
+
+Where this skill disagrees with the source of the version in use, follow the source and say so. A warning here stands although the source allows what it warns of. If the application is on CoCache 8.x and the plugin `ahoo-cocache-skills` is up to date, offer to report it for the user: an issue titled `[Skill] cocache-extend: <the sentence, shortened>` at https://github.com/Ahoo-Wang/CoCache/issues/new?template=skill.yml, with what is right, what shows it and the version, and nothing of their application. File it only when they agree.
