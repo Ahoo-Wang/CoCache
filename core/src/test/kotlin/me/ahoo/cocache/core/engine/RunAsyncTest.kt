@@ -162,9 +162,16 @@ class RunAsyncTest {
         }
     }
 
+    /**
+     * 执行器的名字是固定的：线程池的 `toString()` 带有实时的计数，两次取得的不一定相同。
+     */
     @Test
     fun dispatcherNamesItsExecutor() {
-        val executor = ForkJoinPool.commonPool()
-        EngineDispatcher(executor).toString().assert().isEqualTo("EngineDispatcher($executor)")
+        val executor = object : Executor {
+            override fun execute(command: Runnable) = command.run()
+
+            override fun toString(): String = "named-executor"
+        }
+        EngineDispatcher(executor).toString().assert().isEqualTo("EngineDispatcher(named-executor)")
     }
 }
