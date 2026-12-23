@@ -22,6 +22,7 @@ import me.ahoo.cocache.core.codec.StringCodec
 import me.ahoo.cocache.core.memory.InMemoryBackend
 import me.ahoo.cocache.spring.cache.CoCacheSpringCacheManager
 import me.ahoo.test.asserts.assert
+import me.ahoo.test.asserts.assertThrownBy
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.springframework.transaction.TransactionDefinition
@@ -513,6 +514,42 @@ class TransactionNestingTest {
             othersRead("k")
         }
         admin.inspect("k").local.assert().isNull()
+    }
+
+    /**
+     * 内层提交结果未知（它其实已经提交）：推迟的写入与 `clear` 当时就处理一次，内层提交的行不等到外层结束才看得到；
+     * 外层结束之后再处理一次。
+     */
+    @Test
+    fun anUnknownOutcomeOfTheInnerIsHandledAtOnceAndAgainAfterTheOuter() {
+        val admin = requireNotNull(runtime.admin("user"))
+        fun othersReadEntry(): String? = CompletableFuture.supplyAsync { entries["e"] }.join()
+        auditTx.executeWithoutResult { audit.write("e", "old") }
+        othersReadEntry().assert().isEqualTo("old")
+        commit("k", "old")
+        othersRead("k").assert().isEqualTo("old")
+        // 没有写入、也没有登记失效的 key：它的本地副本只由 `clear` 清空
+        commit("cleared", "row")
+        othersRead("cleared").assert().isEqualTo("row")
+        ordersTx.executeWithoutResult {
+            orders.write("k", "new")
+            audit.failAfterCommit = true
+            assertThrownBy<TransactionSystemException> {
+                auditTx.executeWithoutResult {
+                    audit.write("e", "new")
+                    springEntries.put("e", "new")
+                    springUsers.put("k", "new")
+                    springUsers.clear()
+                }
+            }
+            audit.failAfterCommit = false
+            othersReadEntry().assert().isEqualTo("new")
+            admin.inspect("cleared").local.assert().isNull()
+            othersRead("k").assert().isEqualTo("old")
+            othersRead("cleared")
+        }
+        admin.localSize.assert().isEqualTo(0)
+        othersRead("k").assert().isEqualTo("new")
     }
 
     /**

@@ -110,7 +110,7 @@ fun rename(id: String, name: String) {
 - `REQUIRES_NEW` invalidates when it ends; without an active transaction it invalidates immediately. Registrations from another synchronization's `afterCommit` or `afterCompletion` are not lost.
 - Only thread-bound transactions are visible. In a reactive transaction (R2DBC, `@Transactional` suspend functions) it invalidates immediately, before the commit; invalidate after the transaction ends instead.
 - It takes a `Cache` (derived copies only); for a join view, pass the component cache. Authoritative writes are synchronous: make them part of the operation, not an after-commit step.
-- Through the transaction-aware cache manager, `@CacheEvict` is registered like `TransactionalInvalidator` (invalidated after the commit and after a rollback), and `@CachePut` is written after the commit and dropped on rollback (see `spring-cache.md`).
+- Through the transaction-aware cache manager, `@CacheEvict` is registered like `TransactionalInvalidator` (invalidated after the commit and after a rollback), and `@CachePut` is written after the commit, dropped on rollback, and turned into an invalidation when the commit outcome is unknown (see `spring-cache.md`).
 
 ## Writers outside the application
 

@@ -24,6 +24,7 @@ import me.ahoo.test.asserts.assert
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.springframework.transaction.TransactionDefinition
+import org.springframework.transaction.TransactionSystemException
 import org.springframework.transaction.support.TransactionSynchronization
 import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate
@@ -32,15 +33,15 @@ import java.util.concurrent.Executors
 import kotlin.random.Random
 
 /**
- * 两个事务管理器随机嵌套的模型：每个种子随机执行写一行并随后失效或 `@CachePut`、读取、同步回调中的读取、各种传播行为的嵌套与回滚，
- * 在安静点由别的线程读取与提交。一行只在写它的事务结束之后才由别的事务写（数据库的行锁）。全部结束之后，缓存中的值必须等于已提交的数据，
+ * 两个事务管理器随机嵌套（以及只有一个、没有监听器）的模型：每个种子随机执行写一行并随后失效或 `@CachePut`、读取、同步回调中的读取、
+ * 各种传播行为的嵌套、回滚与结果未知的提交（其实生效或没有生效），在安静点由别的线程读取与提交。一行只在写它的事务结束之后才由别的事务写（数据库的行锁）。全部结束之后，缓存中的值必须等于已提交的数据，
  * 线程上不留下记录。失败时输出种子与步骤，以 [seeds] 换成那一个种子重放。
  */
 class TransactionNestingModelTest {
     private val seeds = 1L..2_000L
 
-    private inner class Side(val name: String, val runtime: CacheRuntime) {
-        val tm = InMemoryTransactionManager().apply { addListener(TransactionNestingListener(this)) }
+    private inner class Side(val name: String, val runtime: CacheRuntime, listening: Boolean) {
+        val tm = InMemoryTransactionManager().apply { if (listening) addListener(TransactionNestingListener(this)) }
         val cache: Cache<String, String> = runtime.create(
             cacheSpec(name) {
                 codec = StringCodec
@@ -65,12 +66,17 @@ class TransactionNestingModelTest {
     private val pool = Executors.newSingleThreadExecutor()
     private fun <T> other(block: () -> T): T = pool.submit(Callable(block)).get()
 
-    private inner class Run(seed: Long) {
+    /**
+     * 一次提交是否报错；报错时 Spring 都报告 `STATUS_UNKNOWN`。
+     */
+    private enum class Commit { ACKNOWLEDGED, APPLIED_BUT_FAILED, FAILED }
+
+    private inner class Run(seed: Long, managers: List<String>) {
         val random = Random(seed)
         val trace = StringBuilder()
         val runtime = CacheRuntime.builder().backend(InMemoryBackend())
             .fillObserver(TransactionalFillObserver({ true }, { FillInTransaction.REGISTERED_KEYS })).build()
-        val sides = listOf(Side("O", runtime), Side("A", runtime))
+        val sides = managers.map { Side(it, runtime, listening = managers.size > 1) }
         val springs = TransactionAwareSpringCacheManager(CoCacheSpringCacheManager(runtime))
         val invalidator = TransactionalInvalidator()
         val keys = listOf("x", "y")
@@ -158,22 +164,36 @@ class TransactionNestingModelTest {
             }
             val savepoint = propagation == TransactionDefinition.PROPAGATION_NESTED && existing != null
             val rollback = (starts || savepoint) && random.nextInt(3) == 0
+            val commit = if (starts && !rollback && random.nextInt(4) == 0) {
+                if (random.nextBoolean()) Commit.APPLIED_BUT_FAILED else Commit.FAILED
+            } else {
+                Commit.ACKNOWLEDGED
+            }
             val tx = when {
-                starts -> Tx(readOnly, rollback)
+                starts -> Tx(readOnly, rollback || commit == Commit.FAILED)
                 propagation == TransactionDefinition.PROPAGATION_NOT_SUPPORTED -> null
                 else -> existing
             }
             log(depth, "${side.name} propagation=$propagation readOnly=$readOnly starts=$starts savepoint=$savepoint {")
             side.bound.addLast(tx)
             if (savepoint && rollback) requireNotNull(existing).undoing++
-            template.executeWithoutResult { status ->
-                repeat(random.nextInt(1, 6)) { if (budget-- > 0) step(depth + 1) }
-                if (rollback) status.setRollbackOnly()
+            try {
+                template.executeWithoutResult { status ->
+                    repeat(random.nextInt(1, 6)) { if (budget-- > 0) step(depth + 1) }
+                    if (rollback) status.setRollbackOnly()
+                    side.tm.failCommit = commit == Commit.FAILED
+                    side.tm.failAfterCommit = commit == Commit.APPLIED_BUT_FAILED
+                }
+            } catch (e: TransactionSystemException) {
+                check(commit != Commit.ACKNOWLEDGED) { "Unexpected: $e" }
+            } finally {
+                side.tm.failCommit = false
+                side.tm.failAfterCommit = false
             }
             side.bound.removeLast()
             if (savepoint && rollback) requireNotNull(existing).undoing--
             if (starts) side.locks.values.removeAll { it === tx }
-            log(depth, "} ${if (rollback) "ROLLBACK" else "end"}")
+            log(depth, "} ${if (rollback) "ROLLBACK" else "end $commit"}")
         }
 
         fun run(): String? {
@@ -207,8 +227,13 @@ class TransactionNestingModelTest {
     fun destroy() = pool.shutdown()
 
     @Test
-    fun theCacheEndsWithTheCommittedRows() {
-        val failures = seeds.mapNotNull { seed -> Run(seed).run()?.let { seed to it } }
+    fun theCacheEndsWithTheCommittedRows() = verify(listOf("O", "A"))
+
+    @Test
+    fun theCacheEndsWithTheCommittedRowsOfASingleManager() = verify(listOf("O"))
+
+    private fun verify(managers: List<String>) {
+        val failures = seeds.mapNotNull { seed -> Run(seed, managers).run()?.let { seed to it } }
         val shortest = failures.minByOrNull { it.second.length }
         failures.size.assert()
             .withFailMessage { "${failures.size} of ${seeds.count()} seeds failed; seed=${shortest?.first}\n${shortest?.second}" }

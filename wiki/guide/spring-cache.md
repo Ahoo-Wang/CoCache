@@ -130,8 +130,8 @@ With `spring-tx` on the classpath, the starter wraps the manager in CoCache's tr
 |------------|-------------|--------------|
 | `@CacheEvict` | `evict(key)` | Registered with the transaction. The key is invalidated after the commit **and** after a rollback. |
 | `@CacheEvict(beforeInvocation = true)` | `evictIfPresent(key)` | Invalidated at once, as Spring requires, and registered as well, so it's invalidated again after the commit or rollback. |
-| `@CachePut` | `put(key, value)` | Written after the commit. Dropped on rollback. A `null` result is an invalidation and is registered like `@CacheEvict`. |
-| `@CacheEvict(allEntries = true)` | `clear()` | This instance's L2 is cleared after the commit. Dropped on rollback. |
+| `@CachePut` | `put(key, value)` | Written after the commit. Dropped on rollback. If the commit outcome is unknown, the key is invalidated instead. A `null` result is an invalidation and is registered like `@CacheEvict`. |
+| `@CacheEvict(allEntries = true)` | `clear()` | This instance's L2 is cleared after the commit, or when the commit outcome is unknown. Dropped on rollback. |
 | `@CacheEvict(allEntries = true, beforeInvocation = true)` | `invalidate()` | This instance's L2 is cleared at once. |
 
 Outside a transaction, every operation runs at once.
@@ -140,6 +140,7 @@ Why the decorator does this:
 
 - **Invalidate after the commit.** Invalidating before the commit would let a concurrent read cache the old row. For `beforeInvocation = true`, the invalidation after the commit removes an old row that a read on another instance loaded between the eviction and the commit.
 - **Invalidate after a rollback too.** A `@Cacheable(sync = true)` read in the same transaction runs inside it and can load a row you wrote but never committed. Spring's decorator skips `@CacheEvict` on rollback, which would leave that row in Redis until `ttl`.
+- **Invalidate when the outcome is unknown.** A commit can fail with an exception although the database applied it, for example when the connection drops before the reply arrives. Spring can then report the outcome as unknown. In that case, writing the `@CachePut` value could cache a row that was never committed, and dropping it could leave the old value in the cache until `ttl`. CoCache invalidates the key, so the next read loads whatever the database holds. This depends on what Spring reports. After a failed commit it can also report a rollback, typically with JPA, or with JDBC when the rollback that follows succeeds. The value is then dropped as on any rollback, and an old value can stay until `ttl`. `@CacheEvict` invalidates in every case.
 - **Later evictions win.** At the commit, CoCache runs the invalidations first, then the writes. A `@CachePut` followed by a `@CacheEvict` of the same key ends with the key evicted, and a `@CacheEvict` followed by a `@CachePut` ends with the new value.
 - **Savepoints.** When a `NESTED` transaction (or a programmatic savepoint) rolls back, writes registered after the savepoint are dropped, and registered keys are invalidated at once.
 

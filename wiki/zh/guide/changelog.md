@@ -27,6 +27,10 @@ description: CoCache 版本发布历史和重要变更。
 - 在另一个事务管理器的读写事务中开始的事务看得到外层未提交的数据，它的缓存操作却随内层结束。外层回滚之后，未提交的值留在 Redis 中直到 `ttl`；失效也可能早于外层的提交执行，被并发的读取抵消。现在失效在外层结束之后再执行一次，外层回滚时失效内层加载的内容，内层的 `@CachePut` 改为失效它的 key，不写入可能来自未提交数据的值。starter 为应用上下文中的全部事务管理器接好这一机制，只有一个时什么也不做。见[在事务中失效](./freshness.md#transactions)。
 - 新增公开 API：`cocache-spring` 的 `TransactionNestingListener`，供不用 starter 的应用使用。
 
+### 修复：提交结果未知时，`@CachePut` 改为失效它的 key {#unreleased-unknown-commit}
+
+- Spring 报告提交结果未知（提交抛出异常，数据库却可能已经提交）时，CoCache 直接丢弃这个事务中推迟的 `@CachePut`，也不失效它们的 key。如果数据库其实已经提交，缓存一直返回旧值，直到 `ttl`。现在失效这些 key，下一次读取加载数据库中实际的值。推迟的 `@CacheEvict(allEntries = true)` 在这种情况下现在也会执行。Spring 报告回滚时，两者仍然丢弃。见 [Spring Cache](./spring-cache.md#transactions)。
+
 ## v8.3.0（当前版本） {#v8-3-0}
 
 **模块组：** `me.ahoo.cocache` · 发布于 2026-12-15 · 次版本：新增 `Store.getRemoteWithDigest` / `ConditionalGet.Current<V>` 与 `CacheFailures.recoverTransient` / `recoverTransientCompose`，停止已发布库元数据向外泄漏内部 BOM，并包含核心引擎、Redis 后端、Spring Boot starter、示例应用、文档与依赖更新等多项修复与改进（#1045–#1060）。仅向后兼容地新增公开 API，线格式与频道都不变，8.3.0 实例可以与 8.2.x、8.1.x、8.0.x 实例共用 Redis，逐台升级。
