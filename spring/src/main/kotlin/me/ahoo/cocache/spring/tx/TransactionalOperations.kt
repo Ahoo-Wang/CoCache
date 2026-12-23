@@ -44,6 +44,7 @@ internal fun interface InvalidationFailureHandler {
  * - **回滚**：只失效（同步 API 的 loader 在调用方线程上参与事务，事务内的读穿透可能已经把未提交的数据写入 L1），写入丢弃。
  * - **提交结果未知**（[Outcome.UNKNOWN]，如数据库已经提交、提交调用却报错）：写入既不能执行（数据可能没有提交），也不能只是丢弃
  *   （数据可能已经提交，缓存中的旧值会留到 `ttl`），改为失效它的 key（[invalidateWrites]）；`clear` 照常执行。登记的失效照常执行。
+ *   尝试过提交（[commitAttempted]）之后，Spring 报告回滚也算结果未知：`JpaTransactionManager`（Hibernate）在提交报错时总是这样报告。
  * - **回滚到 savepoint**（`NESTED`、编程式 savepoint）：立即失效到目前为止登记的全部 key，登记保留，事务结束时照常再失效一次；
  *   丢弃 savepoint 之后登记的写入。savepoint 之后登记的失效保留，多余的失效无害。不抛出：Spring 在回滚数据库到 savepoint
  *   之前调用它，抛出会跳过数据库的回滚。
@@ -151,6 +152,11 @@ internal class TransactionalOperations private constructor(private val manager: 
     private var phase = Phase.OPEN
 
     /**
+     * 本事务已经开始提交（[beforeCommit]、[committing]）：之后即使 Spring 报告回滚，也不能说明数据没有提交（[outcomeOf]）。
+     */
+    private var commitAttempted = false
+
+    /**
      * 本事务的结果（[complete]）。
      */
     private enum class Outcome {
@@ -158,7 +164,7 @@ internal class TransactionalOperations private constructor(private val manager: 
         ROLLED_BACK,
 
         /**
-         * 数据源可能已经提交，也可能没有：提交（或回滚）报错，或本事务的同步没有得到回调（[abandoned]）。
+         * 数据源可能已经提交，也可能没有：提交（或回滚）报错（[outcomeOf]），或本事务的同步没有得到回调（[abandoned]）。
          */
         UNKNOWN,
     }
@@ -343,21 +349,36 @@ internal class TransactionalOperations private constructor(private val manager: 
      */
     private fun outer(): TransactionalOperations? = OpenTransactions.visibleTo(manager).firstOrNull()
 
+    /**
+     * Spring 只在提交时、调用数据源提交之前回调它，回滚（业务异常、`setRollbackOnly`）不回调。本同步在其它同步的 `beforeCommit` 中才
+     * 第一次注册时收不到（Spring 对同步列表的快照调用回调），由 [committing] 补上。
+     */
+    override fun beforeCommit(readOnly: Boolean) {
+        commitAttempted = true
+    }
+
     override fun afterCommit() {
         complete(Outcome.COMMITTED)
     }
 
     /**
-     * 兜底，已经完成时什么也不做：回滚只失效；提交（`afterCommit` 没有执行，见类注释）照常执行写入；其它状态都是结果未知。
+     * 兜底，已经完成时什么也不做：回滚只失效；提交（`afterCommit` 没有执行，见类注释）照常执行写入；其它都是结果未知（[outcomeOf]）。
      */
     override fun afterCompletion(status: Int) {
-        complete(
-            when (status) {
-                TransactionSynchronization.STATUS_COMMITTED -> Outcome.COMMITTED
-                TransactionSynchronization.STATUS_ROLLED_BACK -> Outcome.ROLLED_BACK
-                else -> Outcome.UNKNOWN
-            }
-        )
+        complete(outcomeOf(status))
+    }
+
+    /**
+     * 尝试过提交之后报告的回滚按结果未知处理：提交抛出的不是 `TransactionException`（`JdbcTransactionManager` 与 `JpaTransactionManager`
+     * 把它翻译成 `DataAccessException`），或 `rollbackOnCommitFailure` 为 `true` 时，Spring 先回滚，回滚没有报错就报告
+     * `STATUS_ROLLED_BACK`，而数据库可能在报错之前已经提交（应答丢失），这次回滚什么也没有撤销。
+     *
+     * 数据库其实没有提交时（如提交时的约束冲突，或排在后面的同步在 `beforeCommit` 中抛出）分不出来，只是多失效几次。
+     */
+    private fun outcomeOf(status: Int): Outcome = when (status) {
+        TransactionSynchronization.STATUS_COMMITTED -> Outcome.COMMITTED
+        TransactionSynchronization.STATUS_ROLLED_BACK -> if (commitAttempted) Outcome.UNKNOWN else Outcome.ROLLED_BACK
+        else -> Outcome.UNKNOWN
     }
 
     override fun savepoint(savepoint: Any) {
@@ -631,12 +652,26 @@ internal class TransactionalOperations private constructor(private val manager: 
          * 当前事务的登记：在当前事务自己的同步列表中查找，第一次登记时注册。调用方保证事务同步已激活。
          */
         fun current(): TransactionalOperations {
-            TransactionSynchronizationManager.getSynchronizations()
-                .firstOrNull { it is TransactionalOperations }
-                ?.let { return it as TransactionalOperations }
+            existing()?.let { return it }
             val operations = TransactionalOperations(OpenTransactions.currentManager())
             TransactionSynchronizationManager.registerSynchronization(operations)
             return operations
+        }
+
+        /**
+         * 当前事务已有的登记；没有登记过时为 `null`。调用方保证事务同步已激活。
+         */
+        private fun existing(): TransactionalOperations? =
+            TransactionSynchronizationManager.getSynchronizations().firstNotNullOfOrNull { it as? TransactionalOperations }
+
+        /**
+         * 当前事务即将提交（[TransactionNestingListener.beforeCommit]，此时全部同步的 `beforeCommit` 都已执行）：在其中才第一次注册的登记
+         * 收不到自己的 [TransactionalOperations.beforeCommit]，在这里补上。
+         */
+        fun committing() {
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                existing()?.commitAttempted = true
+            }
         }
     }
 }

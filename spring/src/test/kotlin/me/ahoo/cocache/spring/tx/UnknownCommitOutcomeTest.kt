@@ -27,7 +27,10 @@ import me.ahoo.test.asserts.assert
 import me.ahoo.test.asserts.assertThrownBy
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedClass
+import org.junit.jupiter.params.provider.EnumSource
 import org.springframework.cache.interceptor.SimpleCacheErrorHandler
+import org.springframework.dao.DataAccessResourceFailureException
 import org.springframework.transaction.TransactionSystemException
 import org.springframework.transaction.support.TransactionSynchronization
 import org.springframework.transaction.support.TransactionSynchronizationManager
@@ -36,11 +39,28 @@ import java.util.concurrent.CopyOnWriteArrayList
 import org.springframework.cache.Cache as SpringCache
 
 /**
- * 提交结果未知（`STATUS_UNKNOWN`）时，经 [TransactionAwareSpringCache] 推迟的写入改为失效它的 key，`clear` 照常执行。
- * 只有一个事务管理器，没有 [TransactionNestingListener]；嵌套的情形见 [TransactionNestingTest]，随机的见 [TransactionNestingModelTest]。
+ * 提交结果未知时，经 [TransactionAwareSpringCache] 推迟的写入改为失效它的 key，`clear` 照常执行。提交报错之后 Spring 报告的不一定是
+ * `STATUS_UNKNOWN`，也可能是 `STATUS_ROLLED_BACK`（[Reported]），两者的结果必须相同。
+ *
+ * 只有一个事务管理器，没有 [TransactionNestingListener]；是否尝试过提交的判断见 [CommitAttemptTest]，嵌套的情形见
+ * [TransactionNestingTest]，随机的见 [TransactionNestingModelTest]。
  */
-class UnknownCommitOutcomeTest {
-    private val transactions = InMemoryTransactionManager()
+@ParameterizedClass
+@EnumSource
+class UnknownCommitOutcomeTest(private val reported: Reported) {
+    /**
+     * 提交失败时抛出的异常，与 Spring 因此报告的状态。
+     */
+    enum class Reported(val status: Int, val commitFailure: (String) -> RuntimeException) {
+        UNKNOWN(TransactionSynchronization.STATUS_UNKNOWN, ::TransactionSystemException),
+
+        /**
+         * `JdbcTransactionManager`（随后的回滚成功时）与 `JpaTransactionManager`（配合 Hibernate 时总是）这样报告，即使数据库已经提交。
+         */
+        ROLLED_BACK(TransactionSynchronization.STATUS_ROLLED_BACK, ::DataAccessResourceFailureException),
+    }
+
+    private val transactions = InMemoryTransactionManager().apply { commitFailure = reported.commitFailure }
     private val tx = TransactionTemplate(transactions)
     private val memory = InMemoryBackend()
     private val backend = HookedBackend(memory)
@@ -68,7 +88,7 @@ class UnknownCommitOutcomeTest {
     }
 
     /**
-     * 缺陷复现：数据库已经提交、提交调用却报错（`STATUS_UNKNOWN`）时，推迟的 `@CachePut` 被丢弃，也没有失效它的 key，
+     * 缺陷复现：数据库已经提交、提交调用却报错时，推迟的 `@CachePut` 被丢弃，也没有失效它的 key，
      * 缓存一直返回提交之前的值，直到 `ttl`。
      */
     @Test
@@ -194,11 +214,11 @@ class UnknownCommitOutcomeTest {
     private fun readThrough(key: String): String? = user.get(key, CacheLoader { transactions.read(it) })
 
     /**
-     * 执行一个提交失败的事务，并确认 Spring 报告的是 `STATUS_UNKNOWN`，不是回滚。
+     * 执行一个提交失败的事务，并确认 Spring 报告的是 [reported]。
      */
     private fun completeWithUnknownOutcome(block: () -> Unit) {
         val statuses = ArrayList<Int>()
-        assertThrownBy<TransactionSystemException> {
+        assertThrownBy<RuntimeException> {
             tx.executeWithoutResult {
                 TransactionSynchronizationManager.registerSynchronization(object : TransactionSynchronization {
                     override fun afterCompletion(status: Int) {
@@ -208,6 +228,6 @@ class UnknownCommitOutcomeTest {
                 block()
             }
         }
-        statuses.assert().containsExactly(TransactionSynchronization.STATUS_UNKNOWN)
+        statuses.assert().containsExactly(reported.status)
     }
 }

@@ -29,7 +29,9 @@ description: CoCache 版本发布历史和重要变更。
 
 ### 修复：提交结果未知时，`@CachePut` 改为失效它的 key {#unreleased-unknown-commit}
 
-- Spring 报告提交结果未知（提交抛出异常，数据库却可能已经提交）时，CoCache 直接丢弃这个事务中推迟的 `@CachePut`，也不失效它们的 key。如果数据库其实已经提交，缓存一直返回旧值，直到 `ttl`。现在失效这些 key，下一次读取加载数据库中实际的值。推迟的 `@CacheEvict(allEntries = true)` 在这种情况下现在也会执行。Spring 报告回滚时，两者仍然丢弃。见 [Spring Cache](./spring-cache.md#transactions)。
+- 提交抛出异常、数据库却可能已经提交时（例如应答到达之前连接断开），CoCache 直接丢弃这个事务中推迟的 `@CachePut`，也不失效它们的 key。如果数据库其实已经提交，缓存一直返回旧值，直到 `ttl`。现在失效这些 key，下一次读取加载数据库中实际的值。推迟的 `@CacheEvict(allEntries = true)` 在这种情况下现在也会执行。
+- Spring 把提交失败报告为回滚时同样如此：`JpaTransactionManager` 加 Hibernate 的提交失败都这样报告，`JdbcTransactionManager` 在随后的回滚成功时这样报告。提交真的失败时（如约束冲突）现在会多失效一次。没有尝试提交的回滚仍然丢弃两者。
+- 不用 starter 时，如果事务第一次用到 CoCache 可能是在另一个同步的 `beforeCommit` 中，只有一个事务管理器也要登记 `TransactionNestingListener`。见 [Spring Cache](./spring-cache.md#transactions)。
 
 ## v8.3.0（当前版本） {#v8-3-0}
 

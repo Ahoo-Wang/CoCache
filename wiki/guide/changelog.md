@@ -29,7 +29,9 @@ description: Release history and notable changes for CoCache.
 
 ### Fix: `@CachePut` invalidates its key when the commit outcome is unknown {#unreleased-unknown-commit}
 
-- When Spring reported the outcome of a commit as unknown (the commit threw, but the database may have applied it), CoCache dropped the `@CachePut` values deferred in that transaction without invalidating their keys. If the database had committed, the cache kept returning the old value until `ttl`. Those keys are now invalidated, so the next read loads what the database holds. A deferred `@CacheEvict(allEntries = true)` now runs in this case too. When Spring reports a rollback, both are still dropped. See [Spring Cache](./spring-cache.md#transactions).
+- When a commit threw although the database may have applied it (the connection dropped before the reply arrived, for example), CoCache dropped the `@CachePut` values deferred in that transaction without invalidating their keys. If the database had committed, the cache kept returning the old value until `ttl`. Those keys are now invalidated, so the next read loads what the database holds. A deferred `@CacheEvict(allEntries = true)` now runs in this case too.
+- This also covers failed commits that Spring reports as a rollback. It does so for every failed commit with `JpaTransactionManager` and Hibernate, and with `JdbcTransactionManager` when the rollback that follows succeeds. A commit that really failed, such as on a constraint violation, now causes an extra invalidation. A rollback without a commit attempt still drops both.
+- Without the starter, register `TransactionNestingListener` even on a single transaction manager if a transaction can first use CoCache in another synchronization's `beforeCommit`. See [Spring Cache](./spring-cache.md#transactions).
 
 ## v8.3.0 (Current) {#v8-3-0}
 
