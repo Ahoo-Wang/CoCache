@@ -108,8 +108,9 @@ jobs:
           path: '**/build/reports/tests/'
           retention-days: 7
 
+      # Dependabot PR 虽在本仓库内创建分支，但 GitHub 不向其暴露 Actions secrets（即使维护者手动重跑也是如此）
       - name: Upload coverage to Codecov
-        if: ${{ env.TRUSTED == 'true' }}
+        if: ${{ env.TRUSTED == 'true' && github.event.pull_request.user.login != 'dependabot[bot]' }}
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
