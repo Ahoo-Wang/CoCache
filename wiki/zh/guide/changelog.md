@@ -5,35 +5,43 @@ description: CoCache 版本发布历史和重要变更。
 
 # 更新日志
 
-## 未发布 {#unreleased}
+## v8.3.1（当前版本） {#v8-3-1}
 
-### 修复：过载时不再丢失回源许可 {#unreleased-load-permits}
+**模块组：** `me.ahoo.cocache` · 发布于 2026-12-23 · 修订版本：修复过载下回源许可泄漏、Pub/Sub 重新订阅被拒绝后收不到失效、`degrade-on-error` 绕过加载上限、多事务管理器嵌套事务，以及 Spring/JPA/JDBC 提交结果未知时推迟的 `@CachePut` / `@CacheEvict(allEntries = true)` 处理（#1064、#1066、#1067），并包含 skills 问题反馈入口（#1063）以及构建、CI 与依赖更新（#1037、#1047、#1049–#1051、#1065、#1068–#1070）。仅在 `cocache-spring` 中新增一个公开类（`TransactionNestingListener`），`cocache-api`、线格式与频道都不变，8.3.1 实例可以与 8.3.0、8.2.x、8.1.x、8.0.x 实例共用 Redis，逐台升级。有两处修复改变了可能察觉到的行为：`/actuator/health/cocache` 现在在 `pubsub` 与 `sharded` 两种模式下都以 `Unconfirmed subscriptions: …`（原为 `Unconfirmed sharded subscriptions: …`）报告未确认的订阅（[详情](#v8-3-1-resubscribe)）；开启 `cocache.spring-cache.degrade-on-error: true` 时，被限流（`SourceLoadRejectedException`）或超时（`SourceLoadTimeoutException`）的加载现在抛出异常，不再放行直接执行被注解的方法（[详情](#v8-3-1-degrade-on-error)）。
 
-- 设置了 `load-max-concurrent` 时，许可交给等待中的加载的同一刻，它的 `load-acquire-timeout` 恰好到期，这个许可就永久丢失。持续过载时许可逐个泄漏，直到这个缓存拒绝所有加载，过载结束之后也不恢复，只能重启。现在与到时同时到达的许可算取得，与取消同时到达的先归还。
+### 修复：过载时不再丢失回源许可 {#v8-3-1-load-permits}
 
-### 修复：重新订阅被拒绝之后不再收不到失效 {#unreleased-resubscribe}
+- 设置了 `load-max-concurrent` 时，许可交给等待中的加载的同一刻，它的 `load-acquire-timeout` 恰好到期，这个许可就永久丢失。持续过载时许可逐个泄漏，直到这个缓存拒绝所有加载，过载结束之后也不恢复，只能重启。现在与到时同时到达的许可算取得，与取消同时到达的先归还。（#1064）
+
+### 修复：重新订阅被拒绝之后不再收不到失效 {#v8-3-1-resubscribe}
 
 - 订阅连接断开之后，Lettuce 用一条命令重新订阅它的全部频道，被拒绝时只记录日志。这时连接上没有任何订阅，却照样应答 `PING`：实例从此错过所有失效，健康检查仍是 `UP`。Redis Cluster 的 `sharded` 模式下，一条节点连接上有两个以上不同槽的频道时，每次重连都会如此（`CROSSSLOT`）；默认的 `pubsub` 模式下，需要恰好在那一刻被拒绝，如长时间运行的脚本期间的 `BUSY`。现在断开的连接上的每个频道都算未确认，直到 Redis 确认它：每次得到 `PONG` 的心跳清空它的 L2 副本，并单独重新订阅。
 - `sharded` 模式下，Lettuce 跟随 `MOVED` 应答、经一条 CoCache 没有监视的连接订阅时，也会如此：目标是刚加入集群的主节点，或 `MOVED` 给出的地址与客户端拓扑视图中的不同（如设置了 `cluster-announce-hostname`，`MOVED` 仍给出 IP）。这条连接断开，或被拓扑刷新关闭之后，其上的频道再也收不到失效。现在心跳会一直重新订阅这些频道，直到由它监视的连接确认。
-- 期间 `/actuator/health/cocache` 报告 `DOWN`，信息为 `Unconfirmed subscriptions: …`，`pubsub` 模式也是如此。原来的信息是 `Unconfirmed sharded subscriptions: …`。
+- **行为变更：** 订阅尚未确认期间，`/actuator/health/cocache` 现在在 `sharded` 与 `pubsub` 两种模式下都报告 `DOWN`，详情文本为 `Unconfirmed subscriptions: …`（原为仅限 `sharded` 模式的 `Unconfirmed sharded subscriptions: …`）。若监控或告警匹配旧文本，请同步更新。（#1064）
 
-### 修复：`degrade-on-error` 不再绕过加载的上限 {#unreleased-degrade-on-error}
+### 修复：`degrade-on-error` 不再绕过加载的上限 {#v8-3-1-degrade-on-error}
 
-- 开启 `cocache.spring-cache.degrade-on-error: true` 时，`DegradingCacheErrorHandler` 放行 CoCache 缓存的全部读取失败，Spring 随后执行方法。对 `@Cacheable(sync = true)`，这包括被 `load-max-concurrent` 拒绝的加载与超过 `load-timeout` 的加载，Redis 故障期间数据源因此失去保护。现在只有这个缓存自己的 Redis 读取失败（`CacheReadException`）降级；其它读取失败，包括不合法的 key、声明的 loader 失败，以及方法体读取另一个缓存失败，交给原来的处理器，与不开启时相同。
-- 没有数据源的读取（`Store`，或外部来源的 `Cache` 上不带 loader 的读取）不再继承它合并到的、别的调用方的加载失败：那次加载失败、被拒绝或超过 `load-timeout` 时，它自己读 Redis，而不是抛出那次加载的异常。
+- **行为变更：** 开启 `cocache.spring-cache.degrade-on-error: true` 时，`DegradingCacheErrorHandler` 原来放行 CoCache 缓存的全部读取失败，由 Spring 直接执行被注解的方法。对 `@Cacheable(sync = true)`，这包括被 `load-max-concurrent` 拒绝的加载（`SourceLoadRejectedException`）与超过 `load-timeout` 的加载（`SourceLoadTimeoutException`），Redis 故障期间数据源因此失去保护。现在只有这个缓存自己的 Redis 读取失败（`CacheReadException`）会降级；被限流或超时的加载、不合法的 key、声明的 loader 失败，以及方法体读取另一个缓存失败，现在会抛出异常（或交给已配置的 `CacheErrorHandler`），与未开启 `degrade-on-error` 时相同。
+- 没有数据源的读取（`Store`，或外部来源的 `Cache` 上不带 loader 的读取）不再继承它合并到的、别的调用方的加载失败：那次加载失败、被拒绝或超过 `load-timeout` 时，它自己读 Redis，而不是抛出那次加载的异常。（#1064）
 
-### 修复：多个事务管理器的事务相互嵌套 {#unreleased-nested-managers}
+### 修复：多个事务管理器的事务相互嵌套 {#v8-3-1-nested-managers}
 
 - 在另一个事务管理器的读写事务中开始的事务看得到外层未提交的数据，它的缓存操作却随内层结束。外层回滚之后，未提交的值留在 Redis 中直到 `ttl`；失效也可能早于外层的提交执行，被并发的读取抵消。现在失效在外层结束之后再执行一次，外层回滚时失效内层加载的内容，内层的 `@CachePut` 改为失效它的 key，不写入可能来自未提交数据的值。starter 为应用上下文中的全部事务管理器接好这一机制，只有一个时什么也不做。见[在事务中失效](./freshness.md#transactions)。
-- 新增公开 API：`cocache-spring` 的 `TransactionNestingListener`，供不用 starter 的应用使用。
+- 新增公开 API：`cocache-spring` 的 `TransactionNestingListener`，供不用 starter 的应用使用。（#1064）
 
-### 修复：提交结果未知时，`@CachePut` 改为失效它的 key {#unreleased-unknown-commit}
+### 修复：提交结果未知时，`@CachePut` 改为失效它的 key {#v8-3-1-unknown-commit}
 
 - 提交抛出异常、数据库却可能已经提交时（例如应答到达之前连接断开），CoCache 直接丢弃这个事务中推迟的 `@CachePut`，也不失效它们的 key。如果数据库其实已经提交，缓存一直返回旧值，直到 `ttl`。现在失效这些 key，下一次读取加载数据库中实际的值。推迟的 `@CacheEvict(allEntries = true)` 在这种情况下现在也会执行。
 - Spring 把提交失败报告为回滚时同样如此：`JpaTransactionManager` 加 Hibernate 的提交失败都这样报告，`JdbcTransactionManager` 在随后的回滚成功时这样报告。提交真的失败时（如约束冲突）现在会多失效一次。没有尝试提交的回滚仍然丢弃两者。
-- 不用 starter 时，如果事务第一次用到 CoCache 可能是在另一个同步的 `beforeCommit` 中，只有一个事务管理器也要登记 `TransactionNestingListener`。见 [Spring Cache](./spring-cache.md#transactions)。
+- 不用 starter 时，如果事务第一次用到 CoCache 可能是在另一个同步的 `beforeCommit` 中，只有一个事务管理器也要登记 `TransactionNestingListener`。见 [Spring Cache](./spring-cache.md#transactions)。（#1066、#1067）
 
-## v8.3.0（当前版本） {#v8-3-0}
+### 改进：文档、构建、CI 与依赖更新 {#v8-3-1-misc}
+
+- **Skills 反馈入口**：在 `skills/` 与 `CONTRIBUTING.md` 中新增专用 GitHub Issue 表单及指引错误反馈链接。（#1063）
+- **构建与 CI**：将 Gradle 与 Kotlin daemon 堆内存提升至 2 GB（`org.gradle.jvmargs`），将 `:cocache-example` 与已发布库的 Kotlin 2.2 API/语言/标准库兼容下限对齐，并在 Dependabot Pull Request 上跳过 Codecov 上传。（#1068、#1069、#1070）
+- **依赖更新**：升级 Kotlin 至 `2.5.0`（已发布库仍按 Kotlin `2.2` 兼容下限编译）、Gradle 至 `9.9.4`、Node 至 `26.15.1`、pnpm 至 `12.30.1`、Python 至 `3.15.3`，以及 wiki 的 `es-toolkit` 至 `1.54.0`。（#1037、#1047、#1049、#1050、#1051、#1065）
+
+## v8.3.0 {#v8-3-0}
 
 **模块组：** `me.ahoo.cocache` · 发布于 2026-12-15 · 次版本：新增 `Store.getRemoteWithDigest` / `ConditionalGet.Current<V>` 与 `CacheFailures.recoverTransient` / `recoverTransientCompose`，停止已发布库元数据向外泄漏内部 BOM，并包含核心引擎、Redis 后端、Spring Boot starter、示例应用、文档与依赖更新等多项修复与改进（#1045–#1060）。仅向后兼容地新增公开 API，线格式与频道都不变，8.3.0 实例可以与 8.2.x、8.1.x、8.0.x 实例共用 Redis，逐台升级。
 
