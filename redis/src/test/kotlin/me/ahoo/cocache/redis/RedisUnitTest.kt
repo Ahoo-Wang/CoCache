@@ -23,7 +23,6 @@ import io.lettuce.core.api.StatefulRedisConnection
 import io.lettuce.core.cluster.SlotHash
 import io.lettuce.core.cluster.models.partitions.Partitions
 import io.lettuce.core.cluster.models.partitions.RedisClusterNode
-import io.lettuce.core.cluster.pubsub.RedisClusterPubSubListener
 import io.lettuce.core.cluster.pubsub.StatefulRedisClusterPubSubConnection
 import io.lettuce.core.cluster.pubsub.api.async.RedisClusterPubSubAsyncCommands
 import io.lettuce.core.codec.ByteArrayCodec
@@ -329,7 +328,7 @@ class RedisUnitTest {
             when (method.name) {
                 "addListener" -> {
                     @Suppress("UNCHECKED_CAST")
-                    adapter = args[0] as RedisPubSubAdapter<ByteArray, ByteArray>
+                    (args[0] as? RedisPubSubAdapter<ByteArray, ByteArray>)?.let { adapter = it }
                     null
                 }
 
@@ -456,7 +455,11 @@ class RedisUnitTest {
                 if (nodeDown.get()) failed<String>(RedisException("down")) else completed("PONG")
             },
         )
-        val nodeConnection = stub<StatefulRedisPubSubConnection<ByteArray, ByteArray>>("async" to { nodeAsync })
+        val nodeListeners = NodeListeners()
+        val nodeConnection = stub<StatefulRedisPubSubConnection<ByteArray, ByteArray>>(
+            "addListener" to { args -> nodeListeners.add(7000, args[0]) },
+            "async" to { nodeAsync }
+        )
         val async = stub<RedisClusterPubSubAsyncCommands<ByteArray, ByteArray>>(
             "ssubscribe" to { completed<Void?>(null) },
         )
@@ -467,7 +470,7 @@ class RedisUnitTest {
                 propagation.set(args[0] as Boolean)
                 null
             },
-            "addListener" to { null },
+            "addListener" to { args -> nodeListeners.addCluster(args[0]) },
             "async" to { async },
             "getPartitions" to { partitions },
             "getConnectionAsync" to { CompletableFuture.completedFuture(nodeConnection) },
@@ -486,6 +489,7 @@ class RedisUnitTest {
             channel.ping()
             nodePings.get().assert().isEqualTo(1)
 
+            listOf("a", "b").forEach { nodeListeners.confirmByOwner(partitions, Keyspace("cocache:", it)) }
             nodeDown.set(true)
             runCatching { channel.ping() }.exceptionOrNull().assert().hasRootCauseInstanceOf(RedisException::class.java)
         }
@@ -539,115 +543,6 @@ class RedisUnitTest {
             channel.subscribe(NS, RecordingListener())
             subscribes.get().assert().isEqualTo(2)
         }
-    }
-
-    @Test
-    fun shardedChannelResubscribesWhenAcknowledgedByNonOwner() {
-        val cluster = FakeClusterPubSub()
-        val owner = cluster.owner
-        val replica = cluster.replica
-        val pinged = cluster.pinged
-        val subscribes = cluster.subscribes
-        val staleUnsubscribes = cluster.staleUnsubscribes
-        val pubSub = cluster.pubSub
-        val listener = RecordingListener()
-        ShardedInvalidationChannel(connectionsOf(pubSub), Duration.ofHours(1), Duration.ofMillis(10)).use { channel ->
-            channel.subscribe(NS, listener)
-            val handler = requireNotNull(cluster.listener)
-            val ns = "cocache:inv:ns".toByteArray()
-            handler.ssubscribed(owner, ns, 1)
-            channel.subscribedNode(NS).assert().isEqualTo(ShardedInvalidationChannel.HostAndPort("localhost", 7000))
-            listener.resets.get().assert().isEqualTo(1)
-            channel.ping()
-            pinged.assert().containsExactly(7000)
-            subscribes.get().assert().isEqualTo(1)
-
-            // 副本确认（如故障切换后连接重连到了旧主节点）：心跳判定订阅丢失，重置、在旧节点上退订并重新订阅
-            handler.ssubscribed(replica, ns, 1)
-            listener.resets.get().assert().isEqualTo(2)
-            pinged.clear()
-            channel.ping()
-            listener.resets.get().assert().isEqualTo(3)
-            staleUnsubscribes.get().assert().isEqualTo(1)
-            subscribes.get().assert().isEqualTo(2)
-            // 待确认期间不探测
-            pinged.assert().isEmpty()
-
-            // 旧节点的退订回执被忽略
-            handler.sunsubscribed(replica, ns, 0)
-            listener.resets.get().assert().isEqualTo(3)
-            handler.ssubscribed(owner, ns, 1)
-            listener.resets.get().assert().isEqualTo(4)
-            // 非确认节点发来的退订同样忽略
-            handler.sunsubscribed(replica, ns, 0)
-            listener.resets.get().assert().isEqualTo(4)
-            // 确认节点的退订（slot 迁移）：重置并重新订阅
-            handler.sunsubscribed(owner, ns, 0)
-            listener.resets.get().assert().isEqualTo(5)
-            awaitCondition("resubscribe attempted") { subscribes.get() == 3 }
-            handler.smessage(owner, ns, InvalidationFrame.encode(NodeId.random(), listOf("cocache:ns:k")))
-            listener.received.assert().containsExactly(listOf("k"))
-            // 未知节点的确认：不记录节点，心跳退回探测所属主节点
-            handler.ssubscribed(null, ns, 1)
-            channel.subscribedNode(NS).assert().isNull()
-            pinged.clear()
-            channel.ping()
-            pinged.assert().containsExactly(7000)
-        }
-    }
-
-    /**
-     * 两个节点（所属主节点 7000 与其副本 7003）的集群订阅连接桩：记录 SSUBSCRIBE、节点 PING 与旧节点上的退订。
-     */
-    private inner class FakeClusterPubSub {
-        var listener: RedisClusterPubSubListener<ByteArray, ByteArray>? = null
-        val subscribes = AtomicInteger()
-        val staleUnsubscribes = AtomicInteger()
-        val pinged = CopyOnWriteArrayList<Int>()
-        val owner =
-            clusterNode("owner", 7000, (0 until SlotHash.SLOT_COUNT).toList(), RedisClusterNode.NodeFlag.UPSTREAM)
-        val replica = clusterNode("replica", 7003, emptyList(), RedisClusterNode.NodeFlag.REPLICA)
-        private val partitions = Partitions().apply {
-            add(owner)
-            add(replica)
-            updateCache()
-        }
-        private val async = stub<RedisClusterPubSubAsyncCommands<ByteArray, ByteArray>>(
-            "ssubscribe" to {
-                subscribes.incrementAndGet()
-                completed<Void?>(null)
-            },
-        )
-        val pubSub = stub<StatefulRedisClusterPubSubConnection<ByteArray, ByteArray>>(
-            "setNodeMessagePropagation" to { null },
-            "addListener" to { args ->
-                @Suppress("UNCHECKED_CAST")
-                listener = args[0] as RedisClusterPubSubListener<ByteArray, ByteArray>
-                null
-            },
-            "async" to { async },
-            "getPartitions" to { partitions },
-            "getConnectionAsync" to { args -> CompletableFuture.completedFuture(nodeConnection(args[1] as Int)) },
-        )
-
-        private fun nodeConnection(port: Int) = stub<StatefulRedisPubSubConnection<ByteArray, ByteArray>>(
-            "async" to {
-                stub<RedisPubSubAsyncCommands<ByteArray, ByteArray>>(
-                    "ping" to {
-                        pinged.add(port)
-                        completed("PONG")
-                    },
-                    "sunsubscribe" to {
-                        staleUnsubscribes.incrementAndGet()
-                        completed<Void?>(null)
-                    },
-                )
-            },
-        )
-    }
-
-    private fun clusterNode(id: String, port: Int, slots: List<Int>, flag: RedisClusterNode.NodeFlag): RedisClusterNode {
-        return RedisClusterNode(RedisURI.create("localhost", port), id, true, null, 0, 0, 0, slots, setOf(flag))
     }
 
     @Test

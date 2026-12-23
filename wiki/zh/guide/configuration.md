@@ -86,7 +86,7 @@ cocache:
 | `cocache.caches-validation` | `fail` \| `warn` | `fail` | `cocache.caches` 中名称对应不上任何缓存的条目、设置了 CoCache 不认识的配置项的条目，或设置了不适用于该缓存的配置项的条目，以及 `cocache.defaults`、`cocache.overrides` 下 CoCache 不认识的配置项，如何处理（见[校验](#validation)） |
 | `cocache.redis.*` | — | — | [Redis 后端](#redis)配置 |
 | `cocache.spring-cache.require-sync` | boolean | `false` | `true`：CoCache 缓存上的 `@Cacheable` 缺少 `sync = true` 时启动失败。`false`：只记录告警。见 [Spring Cache](./spring-cache.md#sync-check)。 |
-| `cocache.spring-cache.degrade-on-error` | boolean | `false` | `true`：Spring 的缓存拦截器改用 `DegradingCacheErrorHandler`，CoCache 缓存的读写失败只记录日志、不重新抛出，Redis 故障期间不带 sync 的 `@Cacheable` 因此执行方法。失败的失效、其它缓存的失败仍交给原来的处理器。见 [Spring Cache](./spring-cache.md#failures)。 |
+| `cocache.spring-cache.degrade-on-error` | boolean | `false` | `true`：Spring 的缓存拦截器改用 `DegradingCacheErrorHandler`，CoCache 缓存的 Redis 读取失败与写入失败只记录日志、不重新抛出，Redis 故障期间不带 sync 的 `@Cacheable` 因此执行方法。被拒绝或超时的加载、失败的失效、其它缓存的失败仍交给原来的处理器。见 [Spring Cache](./spring-cache.md#failures)。 |
 | `cocache.refresh-executor` | bean 名 | 内置 | 执行[提前刷新](./freshness.md#refresh-ahead)回源的 `Executor` bean。见[执行器](#executors)。 |
 | `cocache.executor` | bean 名 | 内置 | 执行[异步](./async.md)与[挂起](./coroutines.md)视图的 `Executor` bean：它们的续接、共享加载，以及经它们调用的同步 loader。见[执行器](#executors)。 |
 | `management.health.cocache.enabled` | boolean | `true` | 注册 `cocache` 健康检查（见[下文](#actuator)） |

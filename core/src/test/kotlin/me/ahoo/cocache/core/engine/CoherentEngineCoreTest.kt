@@ -904,6 +904,33 @@ class CoherentEngineCoreTest {
     }
 
     /**
+     * 没有数据源的读取不回源，合并到别的调用方卡住的加载时不以 [SourceLoadTimeoutException] 失败：到了 `load.timeout` 自己读一次 L1。
+     * 这里 L1 中是那次加载的 lease，等待 `lease.wait` 之后是未填充的不存在，与别的节点读到的相同。单 key 与批量相同。
+     */
+    @Test
+    fun aReaderWithoutASourceDoesNotInheritAStuckLoad() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val cache = runtime().create(
+            spec { policy = CachePolicy(load = LoadPolicy(timeout = Duration.ofMillis(200))) }
+        )
+        val stuck = fork("stuck") {
+            cache.get("k") {
+                started.countDown()
+                release.awaitOrFail("release stuck loader")
+                "v"
+            }
+        }
+        started.awaitOrFail("stuck loader started")
+        val single = fork("single") { cache["k"] }
+        val batch = fork("batch") { cache.getAll(listOf("k", "other")) }
+        single.join().assert().isNull()
+        batch.join().assert().isEmpty()
+        release.countDown()
+        stuck.join().assert().isEqualTo("v")
+    }
+
+    /**
      * Java 实现的 [FutureL1Store] 以 `null` 完成读取（实现缺陷）：`FutureL1Store.adapt` 以指明操作的 [IllegalStateException] 失败，
      * 引擎按 L1 读失败处理，没有数据源时以 [CacheReadException] 失败，而不是在之后的分支上抛出更难懂的异常。
      */

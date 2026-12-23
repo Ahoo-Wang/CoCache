@@ -64,7 +64,8 @@ class RedisRegressionTest {
     fun shardedChannelPingWithSharedFailureDisconnectsEveryFailedNode() {
         val partitions = threeShardPartitions()
         val fetchedPorts = CopyOnWriteArrayList<Int>()
-        val pubSub = threeShardPubSub(partitions, fetchedPorts)
+        val nodeListeners = NodeListeners()
+        val pubSub = threeShardPubSub(partitions, fetchedPorts, nodeListeners)
         val connections = connectionsOf(pubSub)
         val channels = listOf("a", "b", "c", "d", "e", "f", "g", "h", "i")
             .map { Keyspace("cocache:", it) }
@@ -80,6 +81,7 @@ class RedisRegressionTest {
 
         ShardedInvalidationChannel(connections, Duration.ofHours(1), Duration.ofMillis(10)).use { channel ->
             channels.forEach { channel.subscribe(it, RecordingListener()) }
+            channels.forEach { nodeListeners.confirmByOwner(partitions, it) }
             fetchedPorts.clear()
             val error = runCatching { channel.ping() }.exceptionOrNull()
             error.assert().isSameAs(sharedTimeout)
@@ -117,13 +119,13 @@ class RedisRegressionTest {
             ch.subscribe(ns, recorded)
             val handler = requireNotNull(cluster.listener)
             // 1. 初始确认在 n1 (7000)
-            handler.ssubscribed(cluster.n1, channelBytes, 1)
+            cluster.confirm(cluster.n1, channelBytes)
             recorded.resets.get().assert().isEqualTo(1)
 
             // 2. 故障切换到 n2 (7001)：checkOwnership 记下 staleNodes[ns]=7000，对 7000 的 sunsubscribe 失败
             cluster.switchOwnerToN2()
             ch.ping()
-            handler.ssubscribed(cluster.n2, channelBytes, 1)
+            cluster.confirm(cluster.n2, channelBytes)
             recorded.resets.get().assert().isEqualTo(3)
 
             // 3. slot 迁回 n1：n2 主动退订，重订阅到 n1 并由 n1 确认（必须清除 staleNodes 中的 n1 标记）
@@ -131,7 +133,7 @@ class RedisRegressionTest {
             val subsBefore = cluster.subscribes.get()
             handler.sunsubscribed(cluster.n2, channelBytes, 0)
             awaitCondition("resubscribed after migration back to n1") { cluster.subscribes.get() == subsBefore + 1 }
-            handler.ssubscribed(cluster.n1, channelBytes, 1)
+            cluster.confirm(cluster.n1, channelBytes)
             val resetsOnN1 = recorded.resets.get()
             val subsOnN1 = cluster.subscribes.get()
 
@@ -319,8 +321,7 @@ class RedisRegressionTest {
             Duration.ofMillis(10)
         ).use { ch ->
             ch.subscribe(ns, recorded)
-            val handler = requireNotNull(cluster.listener)
-            handler.ssubscribed(cluster.n1, channelBytes, 1)
+            cluster.confirm(cluster.n1, channelBytes)
             ch.probe()
             ch.lastHeartbeatFailure.assert().isNull()
 
@@ -329,10 +330,45 @@ class RedisRegressionTest {
             ch.probe()
             ch.lastHeartbeatFailure.assert().isNotNull().contains("cocache:inv:ns")
 
-            // 重新确认后，下一次心跳恢复健康
-            handler.ssubscribed(cluster.n2, channelBytes, 1)
+            // 重新确认之后立即恢复健康，不必等到下一次心跳
+            cluster.confirm(cluster.n2, channelBytes)
+            ch.lastHeartbeatFailure.assert().isNull()
             ch.probe()
             ch.lastHeartbeatFailure.assert().isNull()
+        }
+    }
+
+    /**
+     * Lettuce 换了一条节点连接（如拓扑刷新关闭旧连接）：之前在旧连接上确认的订阅随它丢失，心跳发现连接不是原来那条，
+     * 同一次心跳就重置并重新订阅，得到确认之前报告降级。
+     */
+    @Test
+    fun shardedChannelResubscribesOnAReplacedNodeConnection() {
+        val cluster = FailoverClusterPubSub()
+        val recorded = RecordingListener()
+        val channelBytes = "cocache:inv:ns".toByteArray()
+        ShardedInvalidationChannel(
+            connectionsOf(cluster.pubSub),
+            Duration.ofHours(1),
+            Duration.ofMillis(10)
+        ).use { ch ->
+            ch.subscribe(ns, recorded)
+            cluster.confirm(cluster.n1, channelBytes)
+            repeat(2) { ch.probe() }
+            recorded.resets.get().assert().isEqualTo(1)
+            cluster.subscribes.get().assert().isEqualTo(1)
+
+            cluster.replaceConnections()
+            ch.probe()
+            ch.lastHeartbeatFailure.assert().isNotNull().contains("cocache:inv:ns")
+            recorded.resets.get().assert().isEqualTo(2)
+            cluster.subscribes.get().assert().isEqualTo(2)
+            cluster.confirm(cluster.n1, channelBytes)
+            ch.lastHeartbeatFailure.assert().isNull()
+            ch.probe()
+            ch.lastHeartbeatFailure.assert().isNull()
+            recorded.resets.get().assert().isEqualTo(3)
+            cluster.subscribes.get().assert().isEqualTo(2)
         }
     }
 
@@ -499,21 +535,28 @@ class RedisRegressionTest {
 
     private fun threeShardPubSub(
         partitions: Partitions,
-        fetchedPorts: CopyOnWriteArrayList<Int>
+        fetchedPorts: CopyOnWriteArrayList<Int>,
+        nodeListeners: NodeListeners
     ): StatefulRedisClusterPubSubConnection<ByteArray, ByteArray> {
         val async = stub<RedisClusterPubSubAsyncCommands<ByteArray, ByteArray>>(
             "ssubscribe" to { completed<Void?>(null) },
         )
         val nodePing = stub<RedisPubSubAsyncCommands<ByteArray, ByteArray>>("ping" to { completed("PONG") })
-        val nodeConnection = stub<StatefulRedisPubSubConnection<ByteArray, ByteArray>>("async" to { nodePing })
+        fun nodeConnection(port: Int) = stub<StatefulRedisPubSubConnection<ByteArray, ByteArray>>(
+            "addListener" to { args -> nodeListeners.add(port, args[0]) },
+            "async" to { nodePing }
+        )
+        // 同 Lettuce：每个节点一条缓存的连接
+        val nodeConnections = HashMap<Int, StatefulRedisPubSubConnection<ByteArray, ByteArray>>()
         return stub(
             "setNodeMessagePropagation" to { null },
-            "addListener" to { null },
+            "addListener" to { args -> nodeListeners.addCluster(args[0]) },
             "async" to { async },
             "getPartitions" to { partitions },
             "getConnectionAsync" to { args ->
-                fetchedPorts.add(args[1] as Int)
-                CompletableFuture.completedFuture(nodeConnection)
+                val port = args[1] as Int
+                fetchedPorts.add(port)
+                CompletableFuture.completedFuture(nodeConnections.getOrPut(port) { nodeConnection(port) })
             },
         )
     }
@@ -539,8 +582,23 @@ class RedisRegressionTest {
             },
             "async" to { async },
             "getPartitions" to { partitions },
-            "getConnectionAsync" to { args -> CompletableFuture.completedFuture(nodeConnection(args[1] as Int)) },
+            "getConnectionAsync" to { args ->
+                // 同 Lettuce：每个节点一条缓存的连接
+                CompletableFuture.completedFuture(nodeConnections.getOrPut(args[1] as Int) { nodeConnection(args[1] as Int) })
+            },
         )
+        private val nodeConnections = HashMap<Int, StatefulRedisPubSubConnection<ByteArray, ByteArray>>()
+
+        private val nodeListeners = NodeListeners()
+
+        fun replaceConnections() {
+            nodeConnections.clear()
+            nodeListeners.clear()
+        }
+
+        fun confirm(node: RedisClusterNode, channel: ByteArray) {
+            nodeListeners.confirm(requireNotNull(listener), node, channel)
+        }
 
         fun switchOwnerToN2() {
             n1 = clusterNode("n1", 7000, emptyList(), RedisClusterNode.NodeFlag.REPLICA)
@@ -555,6 +613,7 @@ class RedisRegressionTest {
         }
 
         private fun nodeConnection(port: Int) = stub<StatefulRedisPubSubConnection<ByteArray, ByteArray>>(
+            "addListener" to { args -> nodeListeners.add(port, args[0]) },
             "async" to {
                 stub<RedisPubSubAsyncCommands<ByteArray, ByteArray>>(
                     "ping" to { completed("PONG") },

@@ -86,7 +86,10 @@ internal class InMemoryTransactionManager : AbstractPlatformTransactionManager()
         committed.putAll(requireNotNull(current.get()))
     }
 
-    override fun doRollback(status: DefaultTransactionStatus) = Unit
+    /**
+     * 同真实的数据库：回滚之后（`afterCompletion` 中连接仍然绑定时）已经读不到未提交的写入。
+     */
+    override fun doRollback(status: DefaultTransactionStatus) = requireNotNull(current.get()).clear()
 
     override fun doSetRollbackOnly(status: DefaultTransactionStatus) = Unit
 

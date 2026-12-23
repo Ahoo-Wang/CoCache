@@ -17,6 +17,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.lettuce.core.CommandListenerWriter
 import io.lettuce.core.RedisChannelHandler
 import io.lettuce.core.RedisChannelWriter
+import io.lettuce.core.RedisConnectionStateListener
 import io.lettuce.core.RedisException
 import io.lettuce.core.api.StatefulConnection
 import io.lettuce.core.protocol.CommandExpiryWriter
@@ -45,6 +46,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - 订阅（含断线重连后 Lettuce 自动重新订阅）得到服务端确认时，重置该频道的所有订阅者。
  * - 读不懂的帧（未知版本、未知类型、解码失败）重置该频道的所有订阅者，不丢弃（D3）：丢弃的就是一次失效。
  * - 心跳：周期性 PING 订阅连接，失败或超时即重置所有订阅者（半开连接期间的事件可能已丢失），并强制断开订阅连接，由 Lettuce 自动重连并重新订阅。
+ * - 不假定 Lettuce 的重新订阅会成功：它把一条连接上的全部频道放进一条命令重放，被 Redis 拒绝时（Cluster 中跨 slot 的 `SSUBSCRIBE`、
+ *   `BUSY`、`OOM`、`NOPERM`）只记录日志，而没有任何订阅的连接照样应答 PING。所以承载订阅的连接一断开，它的频道就记为未确认
+ *   （[lost]），直到各自的确认到达；PING 成功而仍未确认的，每次心跳重置订阅者、逐个频道重新订阅，并报告降级（[heartbeatDegraded]）。
  * - 订阅者收到编码 key（[Keyspace.encodedKeys]，S4），按订阅的先后依次回调。
  * - 订阅失败时撤销本次创建的频道条目；单个订阅者抛出异常不影响其余订阅者，订阅时它的 `onReset` 抛出也不让订阅失败（记录后照常返回句柄）。
  * - 订阅阻塞等待 SUBSCRIBE 的应答与服务端确认，两段都不响应中断，被中断时保留中断标志。
@@ -60,6 +64,13 @@ internal abstract class RedisInvalidationChannel(
     private val ackTimeout: Duration,
 ) : InvalidationChannel, AutoCloseable {
     protected val listeners = ConcurrentHashMap<String, CopyOnWriteArrayList<InvalidationListener>>()
+
+    /**
+     * 订阅丢失（承载订阅的连接断开、服务端退订、确认节点不再是所属主节点）后尚未重新确认的频道：期间收不到远端事件，
+     * 本地副本却会从 L1 重新填充，所以每次心跳都重置订阅者并重试订阅（[retryUnconfirmed]），陈旧上界是心跳周期加重新订阅的耗时
+     * （G1），而不是 `localMaxAge`。
+     */
+    protected val unconfirmed: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /**
      * 频道 → 它的 keyspace（[channelOf] 是单射），分发时以它把帧中的存储 key 换成编码 key。订阅时登记，不随退订移除。
@@ -182,9 +193,10 @@ internal abstract class RedisInvalidationChannel(
         listener: InvalidationListener
     ): CopyOnWriteArrayList<InvalidationListener> {
         val channelListeners = CopyOnWriteArrayList(listOf(listener))
-        listeners[channel] = channelListeners
         val ack = CountDownLatch(1)
+        // 登记订阅者之前登记、撤销之后移除：看得到订阅者而不在 pendingAcks 中的频道，首次订阅已经结束（isSubscribing）
         pendingAcks[channel] = ack
+        listeners[channel] = channelListeners
         var subscribed = false
         try {
             connections.join(subscribeAsync(channel.toByteArray(Charsets.UTF_8)))
@@ -193,13 +205,18 @@ internal abstract class RedisInvalidationChannel(
             }
             subscribed = true
         } finally {
-            pendingAcks.remove(channel, ack)
             if (!subscribed) {
                 listeners.remove(channel, channelListeners)
             }
+            pendingAcks.remove(channel, ack)
         }
         return channelListeners
     }
+
+    /**
+     * [channel] 的首次订阅仍在等待确认（[subscribeFirst]）。
+     */
+    protected fun isSubscribing(channel: String): Boolean = pendingAcks.containsKey(channel)
 
     /**
      * 移除订阅者；频道的最后一个订阅者离开时移除条目并 UNSUBSCRIBE（在 [subscriptionLock] 内等待应答，之后的订阅才发出 SUBSCRIBE）。
@@ -218,11 +235,25 @@ internal abstract class RedisInvalidationChannel(
     }
 
     /**
-     * 最近一次心跳失败的原因；最近一次心跳成功（或尚未执行心跳）时为 `null`。只读状态，供健康检查查看。
+     * 最近一次心跳的失败：PING 失败，或心跳任务抛出异常；没有时为 `null`。
      */
     @Volatile
-    internal var lastHeartbeatFailure: String? = null
-        private set
+    private var heartbeatError: String? = null
+
+    /**
+     * 最近一次心跳结束时仍有未确认的订阅（[heartbeatDegraded]）。
+     */
+    @Volatile
+    private var degradedAtLastHeartbeat = false
+
+    /**
+     * 最近一次心跳失败的原因；最近一次心跳成功（或尚未执行心跳）时为 `null`。只读状态，供健康检查查看。
+     *
+     * 未确认的订阅在心跳时判定、在读取时复核：重新订阅的确认在心跳之后才到达，到达即恢复，不必等到下一次心跳；两次心跳之间的断线重连
+     * 不会让它短暂报告失败。
+     */
+    internal val lastHeartbeatFailure: String?
+        get() = heartbeatError ?: if (degradedAtLastHeartbeat) heartbeatDegraded() else null
 
     /**
      * 心跳任务：任何异常都不能逃出去。`scheduleWithFixedDelay` 的任务抛出异常（包括 `Error`）后不再执行，节点从此失去自愈能力（G1），
@@ -234,15 +265,68 @@ internal abstract class RedisInvalidationChannel(
         try {
             probe()
         } catch (e: Throwable) {
-            lastHeartbeatFailure = e.toString()
+            heartbeatError = e.toString()
             log.error(e) { "Invalidation channel heartbeat task failed - continue with the next heartbeat." }
         }
     }
 
     /**
-     * [ping] 正常返回后仍存在的降级原因（如 Sharded 模式下仍有未确认的订阅）；正常时返回 `null`。
+     * [ping] 正常返回后仍存在的降级原因：仍有未确认的订阅。PING 成功只说明连接是活的，不说明订阅还在，
+     * 所以这时心跳不能报告正常，避免永久失败的重新订阅在健康检查中被掩盖。正常时返回 `null`。
      */
-    protected open fun heartbeatDegraded(): String? = null
+    private fun heartbeatDegraded(): String? {
+        val pending = unconfirmed.filter { listeners.containsKey(it) }.sorted()
+        return if (pending.isEmpty()) null else "Unconfirmed subscriptions: ${pending.joinToString(", ")}"
+    }
+
+    /**
+     * 在 [connection] 断开时调用 [onLost]（在它的事件循环上）。断开总是先于重连之后的重放，同一条连接上的确认因此不会早于它：
+     * 先记为未确认、再由确认清除，不需要区分确认来自哪一次连接。
+     */
+    protected fun watchDisconnects(connection: StatefulConnection<ByteArray, ByteArray>, onLost: () -> Unit) {
+        connection.addListener(
+            object : RedisConnectionStateListener {
+                override fun onRedisDisconnected(connection: RedisChannelHandler<*, *>) = onLost()
+            }
+        )
+    }
+
+    /**
+     * 承载 [channels] 的连接断开：在各自的确认到达之前都是未确认的。没有订阅者的频道不记。
+     */
+    protected fun lost(channels: Collection<String>) {
+        channels.filterTo(unconfirmed) { listeners.containsKey(it) }
+    }
+
+    /**
+     * 重置仍未确认的频道的订阅者并逐个重新订阅（每个频道一条命令：一条命令中的频道跨 slot 时会被整条拒绝，见类注释）。
+     * 每次心跳在 PING 成功之后调用：PING 失败时全部订阅者已经重置、连接被强制断开，重新订阅只会同样失败，断线期间每次心跳、
+     * 每个频道都多一条日志。
+     *
+     * @param channels 只重试其中的频道
+     */
+    protected fun retryUnconfirmed(channels: Collection<String> = unconfirmed) {
+        channels.filter { it in unconfirmed }.forEach { channel ->
+            reset(channel)
+            resubscribe(channel)
+        }
+    }
+
+    /**
+     * 重新订阅（不等待）：确认回调负责重置并移出 [unconfirmed]；失败时留在 [unconfirmed] 中等下次心跳。
+     * 失败通常是 Redis 的错误应答，应答本身就是原因，不带堆栈。
+     */
+    protected fun resubscribe(channel: String) {
+        if (!listeners.containsKey(channel)) {
+            unconfirmed.remove(channel)
+            return
+        }
+        subscribeAsync(channel.toByteArray(Charsets.UTF_8)).whenComplete { _, error ->
+            if (error != null) {
+                log.warn { "Invalidation channel[$channel] - resubscribe failed, retry on next heartbeat: $error" }
+            }
+        }
+    }
 
     /**
      * PING 失败（包括抛出 `Error`）时重置全部订阅者并强制重连：重置不能因为 PING 抛出的类型被跳过，否则这一拍本地副本没有清。
@@ -251,9 +335,10 @@ internal abstract class RedisInvalidationChannel(
     internal fun probe() {
         try {
             ping()
-            lastHeartbeatFailure = heartbeatDegraded()
+            degradedAtLastHeartbeat = heartbeatDegraded() != null
+            heartbeatError = null
         } catch (e: Throwable) {
-            lastHeartbeatFailure = e.toString()
+            heartbeatError = e.toString()
             log.warn(e) { "Invalidation channel heartbeat failed - reset all subscribers and force reconnect." }
             resetAll()
             forceReconnect()
@@ -336,10 +421,11 @@ internal abstract class RedisInvalidationChannel(
     }
 
     /**
-     * 订阅得到服务端确认：重置该频道的订阅者，并唤醒等待确认的订阅方。
+     * 订阅得到服务端确认：移出 [unconfirmed]，重置该频道的订阅者，并唤醒等待确认的订阅方。
      */
-    protected open fun acknowledged(channel: ByteArray) {
+    protected fun acknowledged(channel: ByteArray) {
         val name = String(channel, Charsets.UTF_8)
+        unconfirmed.remove(name)
         log.info { "Invalidation channel[$name] subscribed - reset subscribers." }
         reset(name)
         pendingAcks[name]?.countDown()

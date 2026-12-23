@@ -16,7 +16,6 @@ package me.ahoo.cocache.spring.tx
 import me.ahoo.cocache.core.FillKey
 import me.ahoo.cocache.core.FillObserver
 import me.ahoo.cocache.core.FillScope
-import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.util.function.Function
 import java.util.function.Predicate
 
@@ -45,7 +44,8 @@ enum class FillInTransaction {
 /**
  * Spring 事务的回源钩子（RFC 0005 §4.9）：同步变体在调用入口经 [enter] 捕获当前线程的写事务一次（S7），
  * 交给引擎的门控与记录。只认非只读的实际事务（线程绑定的事务同步已激活、`isActualTransactionActive`、不是只读）：
- * 只读事务的快照陈旧、非 Spring 管理的事务、响应式事务都看不到。
+ * 只读事务的快照陈旧、非 Spring 管理的事务、响应式事务都看不到。嵌套在另一个事务管理器的写事务中的只读事务例外：
+ * 它的 loader 读得到外层未提交的数据，按外层的登记门控与记录（`TransactionalOperations.forFills`）。
  *
  * 状态在每个事务自己的登记（`TransactionalOperations`，与 [TransactionalInvalidator] 同一份）中：
  * - **机制 1**（[invalidateFillsOnRollback]）：数据源在事务内产生、进入共享层的 key，在回滚、提交结果未知与回滚到 savepoint 时失效；
@@ -81,26 +81,20 @@ class TransactionalFillObserver(
      * 两者都关闭时不取事务的登记。
      */
     override fun enter(cacheName: String): FillScope? {
-        if (!inWriteTransaction()) {
+        if (!TransactionalOperations.coversFills()) {
             return null
         }
         val mode = modeOf(cacheName)
         if (!mode.invalidateFillsOnRollback && mode.fillInTransaction == FillInTransaction.ALLOW) {
             return null
         }
-        val operations = TransactionalOperations.current()
-        if (!operations.isOpen) {
-            return null
-        }
+        val operations = TransactionalOperations.forFills() ?: return null
         return Scope(operations, cacheName, mode)
     }
 
     override fun enter(): FillScope? {
-        if (!inWriteTransaction()) {
-            return null
-        }
-        val operations = TransactionalOperations.current()
-        return if (operations.isOpen) Scope(operations) else null
+        val operations = TransactionalOperations.forFills() ?: return null
+        return Scope(operations)
     }
 
     /**
@@ -110,10 +104,6 @@ class TransactionalFillObserver(
         val invalidate = invalidateFillsOnRollback.test(cacheName)
         return Mode(invalidate, fillInTransaction.apply(cacheName))
     }
-
-    private fun inWriteTransaction(): Boolean = TransactionSynchronizationManager.isSynchronizationActive() &&
-        TransactionSynchronizationManager.isActualTransactionActive() &&
-        !TransactionSynchronizationManager.isCurrentTransactionReadOnly()
 
     override fun toString(): String = "TransactionalFillObserver"
 

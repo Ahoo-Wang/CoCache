@@ -29,6 +29,7 @@ import org.springframework.beans.factory.ListableBeanFactory
 import org.springframework.beans.factory.ObjectProvider
 import org.springframework.beans.factory.SmartInitializingSingleton
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor
+import org.springframework.beans.factory.config.BeanPostProcessor
 import org.springframework.beans.factory.config.ConfigurableBeanFactory
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory
 import org.springframework.boot.LazyInitializationExcludeFilter
@@ -269,6 +270,16 @@ class CoCacheAutoConfiguration {
         @ConditionalOnMissingBean(FillObserver::class)
         fun cocacheFillObserver(modes: TransactionalFillModes): FillObserver =
             TransactionalFillObserver({ modes.invalidateFillsOnRollback(it) }, { modes.fillInTransaction(it) })
+
+        companion object {
+            /**
+             * 有多个事务管理器时，让事务内的登记认得出嵌套在另一个事务管理器的写事务中的事务（[TransactionNestingRegistrar]）。
+             * 静态：bean 后处理器在其它 bean 之前创建，不能为此提前创建配置类。
+             */
+            @Bean
+            @JvmStatic
+            fun cocacheTransactionNestingRegistrar(): BeanPostProcessor = TransactionNestingRegistrar()
+        }
     }
 
     companion object {

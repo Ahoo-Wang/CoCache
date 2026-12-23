@@ -5,6 +5,28 @@ description: CoCache 版本发布历史和重要变更。
 
 # 更新日志
 
+## 未发布 {#unreleased}
+
+### 修复：过载时不再丢失回源许可 {#unreleased-load-permits}
+
+- 设置了 `load-max-concurrent` 时，许可交给等待中的加载的同一刻，它的 `load-acquire-timeout` 恰好到期，这个许可就永久丢失。持续过载时许可逐个泄漏，直到这个缓存拒绝所有加载，过载结束之后也不恢复，只能重启。现在与到时同时到达的许可算取得，与取消同时到达的先归还。
+
+### 修复：重新订阅被拒绝之后不再收不到失效 {#unreleased-resubscribe}
+
+- 订阅连接断开之后，Lettuce 用一条命令重新订阅它的全部频道，被拒绝时只记录日志。这时连接上没有任何订阅，却照样应答 `PING`：实例从此错过所有失效，健康检查仍是 `UP`。Redis Cluster 的 `sharded` 模式下，一条节点连接上有两个以上不同槽的频道时，每次重连都会如此（`CROSSSLOT`）；默认的 `pubsub` 模式下，需要恰好在那一刻被拒绝，如长时间运行的脚本期间的 `BUSY`。现在断开的连接上的每个频道都算未确认，直到 Redis 确认它：每次得到 `PONG` 的心跳清空它的 L2 副本，并单独重新订阅。
+- `sharded` 模式下，Lettuce 跟随 `MOVED` 应答、经一条 CoCache 没有监视的连接订阅时，也会如此：目标是刚加入集群的主节点，或 `MOVED` 给出的地址与客户端拓扑视图中的不同（如设置了 `cluster-announce-hostname`，`MOVED` 仍给出 IP）。这条连接断开，或被拓扑刷新关闭之后，其上的频道再也收不到失效。现在心跳会一直重新订阅这些频道，直到由它监视的连接确认。
+- 期间 `/actuator/health/cocache` 报告 `DOWN`，信息为 `Unconfirmed subscriptions: …`，`pubsub` 模式也是如此。原来的信息是 `Unconfirmed sharded subscriptions: …`。
+
+### 修复：`degrade-on-error` 不再绕过加载的上限 {#unreleased-degrade-on-error}
+
+- 开启 `cocache.spring-cache.degrade-on-error: true` 时，`DegradingCacheErrorHandler` 放行 CoCache 缓存的全部读取失败，Spring 随后执行方法。对 `@Cacheable(sync = true)`，这包括被 `load-max-concurrent` 拒绝的加载与超过 `load-timeout` 的加载，Redis 故障期间数据源因此失去保护。现在只有这个缓存自己的 Redis 读取失败（`CacheReadException`）降级；其它读取失败，包括不合法的 key、声明的 loader 失败，以及方法体读取另一个缓存失败，交给原来的处理器，与不开启时相同。
+- 没有数据源的读取（`Store`，或外部来源的 `Cache` 上不带 loader 的读取）不再继承它合并到的、别的调用方的加载失败：那次加载失败、被拒绝或超过 `load-timeout` 时，它自己读 Redis，而不是抛出那次加载的异常。
+
+### 修复：多个事务管理器的事务相互嵌套 {#unreleased-nested-managers}
+
+- 在另一个事务管理器的读写事务中开始的事务看得到外层未提交的数据，它的缓存操作却随内层结束。外层回滚之后，未提交的值留在 Redis 中直到 `ttl`；失效也可能早于外层的提交执行，被并发的读取抵消。现在失效在外层结束之后再执行一次，外层回滚时失效内层加载的内容，内层的 `@CachePut` 改为失效它的 key，不写入可能来自未提交数据的值。starter 为应用上下文中的全部事务管理器接好这一机制，只有一个时什么也不做。见[在事务中失效](./freshness.md#transactions)。
+- 新增公开 API：`cocache-spring` 的 `TransactionNestingListener`，供不用 starter 的应用使用。
+
 ## v8.3.0（当前版本） {#v8-3-0}
 
 **模块组：** `me.ahoo.cocache` · 发布于 2026-12-15 · 次版本：新增 `Store.getRemoteWithDigest` / `ConditionalGet.Current<V>` 与 `CacheFailures.recoverTransient` / `recoverTransientCompose`，停止已发布库元数据向外泄漏内部 BOM，并包含核心引擎、Redis 后端、Spring Boot starter、示例应用、文档与依赖更新等多项修复与改进（#1045–#1060）。仅向后兼容地新增公开 API，线格式与频道都不变，8.3.0 实例可以与 8.2.x、8.1.x、8.0.x 实例共用 Redis，逐台升级。

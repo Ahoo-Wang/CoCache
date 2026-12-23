@@ -99,10 +99,13 @@ cocache:
     degrade-on-error: true
 ```
 
-starter 随后为 Spring 的缓存拦截器换上 `DegradingCacheErrorHandler`。它只对 CoCache 缓存生效：读取失败或写入失败记录为一条 `WARN`（不带堆栈，不含 key；该 logger 开启 `DEBUG` 时改为以 `DEBUG` 级别输出，带堆栈），不重新抛出。Spring 随后把这次读取当作未命中、执行方法，结果不缓存。方法就是数据源，缓存的副本可以跳过。其余失败交给原来的处理器（`CachingConfigurer` 给出的，或 Spring 默认的）：
+starter 随后为 Spring 的缓存拦截器换上 `DegradingCacheErrorHandler`。它只对 CoCache 缓存生效：读取失败或写入失败记录为一条 `WARN`（不含 key；默认不带堆栈，该 logger 开启 `DEBUG` 时这条 `WARN` 附上堆栈），不重新抛出。Spring 随后把这次读取当作未命中、执行方法，结果不缓存。方法就是数据源，缓存的副本可以跳过。其余失败交给原来的处理器（`CachingConfigurer` 给出的，或 Spring 默认的）：
 
 - 其它缓存的失败；
+- 不是这个缓存自己的 Redis 读取失败，如回源被拒绝（`load-max-concurrent`）、加载超时（`load-timeout`），以及方法体读取另一个缓存失败：处理器不抛出时 Spring 照样执行方法，放行它们会让 Redis 故障期间的并发上限失效；
 - CoCache 缓存上失败的失效与清空（`@CacheEvict`，以及结果为 `null` 的 `@CachePut`）。默认的 `invalidate-failure: retry` 下它们不会失败；设置为 `throw` 就是要求看到失败。
+
+不要与 `read-failure: throw` 同时使用：那样 `sync = true` 的读取在 Redis 故障时也以读取失败结束，被放行之后方法直接执行，不受 `load-max-concurrent` 约束。
 
 不用 Spring Boot 时，从 `CachingConfigurer.errorHandler()` 返回 `DegradingCacheErrorHandler(yourHandler)`。
 
@@ -142,7 +145,7 @@ classpath 中有 `spring-tx` 时，starter 用 CoCache 的事务装饰器 `Trans
 
 ### 事务内的回源 {#transactional-loads}
 
-同步读取还会关注它所在的事务。这包括 `@Cacheable(sync = true)`，以及在任何带数据源的 CoCache 缓存上直接调用的 `get`、`lookup`、`getAll`、`lookupAll` 与 `get(key, loader)`。只作用于 `PlatformTransactionManager` 的读写事务；只读事务、异步与挂起调用、响应式事务都不受影响。
+同步读取还会关注它所在的事务。这包括 `@Cacheable(sync = true)`，以及在任何带数据源的 CoCache 缓存上直接调用的 `get`、`lookup`、`getAll`、`lookupAll` 与 `get(key, loader)`。只作用于 `PlatformTransactionManager` 的读写事务（以及[嵌套在另一个事务管理器的读写事务中](./freshness.md#transactions)的只读事务）；其它只读事务、异步与挂起调用、响应式事务都不受影响。
 
 - **回滚时失效事务加载的内容**（`invalidate-fills-on-rollback`，默认开启）。事务内的加载可能读到你写入但尚未提交的行，并把它缓存到 Redis；Redis 故障时只缓存到本实例的 L2。CoCache 记录事务加载进缓存的每个 key，在事务回滚、提交结果未知，或 `NESTED` 事务回滚到 savepoint 时失效它们。提交时不动它们：那是已提交的数据。例外是回滚过 savepoint 的事务：Spring 先调用全部同步的 `savepointRollback`，再回滚数据库，其它同步在这里读取缓存时加载到的是即将回滚的行。因此这样的事务提交时同样失效它加载过的全部内容，在推迟的 `@CachePut` 写入之前执行，这些写入保留。回滚时已经加载过的 key 在事务的其余部分也与已登记的 key 一样私有加载。正常结束的嵌套事务不改变什么。不需要登记任何东西，从不调用 `@CacheEvict` 的事务也在覆盖范围内。回滚之前，其它调用方仍可能从 Redis 读到未提交的值：回滚把这个窗口从 `ttl` 缩短到事务的时长。
 - **已登记的 key 私有加载**（`fill-in-transaction`，默认 `registered-keys`）。一个 key 在事务中登记失效之后（`@CacheEvict`、`TransactionalInvalidator`），同一事务内再次加载它不碰 Redis、L2 与其它调用方：值只交给这次调用，计入 `cocache.fills.gated`。登记时还会立即丢弃本实例的副本，所以事务内的下一次读取未命中，加载到你自己的写入。这不是保证：其它线程可能先把已提交的值放回 L2。`private` 让读写事务内的全部加载都是私有的，L2 未命中的读取因此每次都调用数据源；`allow` 关闭这一机制。
