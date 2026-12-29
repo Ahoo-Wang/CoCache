@@ -112,7 +112,7 @@ public void rename(String id, String name) {
 - 回滚时同样失效已登记的 key。loader 在你的线程上执行并参与事务，写入之后的读取可能已经把未提交的行放进 Redis，所有实例在 `ttl` 内都会读到它。多余的失效无害。事务内的加载即使没有登记，回滚时同样失效；已登记的 key 在事务的其余部分私有加载。见 [Spring Cache](./spring-cache.md#transactional-loads)。
 - 回滚到 savepoint 时（`NESTED` 事务），立即失效到目前为止登记的全部 key，事务结束时再失效一次。事务加载过的全部 key 同样如此，即使事务之后提交：Spring 在回滚数据库之前调用 `savepointRollback` 回调，回调中读取缓存可能加载到即将回滚的行。Spring 不把这次回滚报告给 `afterCompletion`，否则嵌套段内加载的未提交行会在外层事务结束之前对所有实例（包括外层事务自己）可见。
 - `REQUIRES_NEW` 的内层事务在它自己结束时失效。
-- 有多个事务管理器（如多数据源）、一个事务在另一个事务管理器的读写事务中开始时，内层登记的失效在内层结束时执行一次，在外层结束之后再执行一次：外层未提交的数据对内层的 loader 可见，只在内层提交之后失效仍然太早。内层的 `@CachePut` 不写入，改为在这两个时刻失效它的 key：它的值可能来自外层未提交的数据。starter 自动处理同一个应用上下文中的全部事务管理器；不用 starter 时，给每个事务管理器登记监听器：`tm.addListener(TransactionNestingListener(tm))`。
+- 有多个事务管理器（如多数据源）、一个事务在另一个事务管理器的读写事务中开始时，内层登记的失效在内层结束时执行一次，在外层结束之后再执行一次：外层未提交的数据对内层的 loader 可见，只在内层提交之后失效仍然太早。内层的 `@CachePut` 不写入：内层提交时在这两个时刻失效它的 key（它的值可能来自外层未提交的数据），内层回滚时仍在外层结束之后失效（对应数据可能写在外层事务中）。starter 自动处理同一个应用上下文中的全部事务管理器；不用 starter 时，给每个 `ConfigurableTransactionManager` 登记监听器：`tm.addListener(TransactionNestingListener(tm))`——如果事务第一次用到 CoCache 可能在另一个同步的 `beforeCommit` 中，即使只有一个事务管理器也要登记（见 [Spring Cache](./spring-cache.md#transactions)）。
 - 迟到的登记不会丢失。在其它同步的 `afterCommit` 中登记的失效立即执行；如果它是这个事务的第一次登记，则在 `afterCompletion` 中执行。立即执行的失效失败时抛给调用方（这里是那个同步）；Spring Cache 的失效则交给 [`CacheErrorHandler`](./spring-cache.md#after-commit-failures)。在 `afterCompletion` 中（例如 `@TransactionalEventListener(AFTER_COMMIT)`）登记时立即失效。
 - 一个缓存失败不影响其余缓存：全部失效之后，抛出第一个异常，其余作为它的 suppressed（只在 [`invalidate-failure: throw`](#redis-down) 时）。回滚之后的失败由 Spring 记录日志，不抛出。
 - 没有活动事务时立即失效。

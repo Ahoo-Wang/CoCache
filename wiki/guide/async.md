@@ -86,6 +86,7 @@ The runtime has one executor for the async and suspending views: `cocache.execut
 - Each call returns its own future. Cancelling it cancels only your wait: the shared load continues for the other callers and still writes Redis. Write ordering is unaffected, because the second invalidation step of a write runs whether or not you cancel.
 - After `runtime.close()`, a call that needs Redis or the loader (a miss, any write) fails with `IllegalStateException("CacheRuntime closed.")` without running, so a write issued after `close()` never reaches Redis. A call already running when the runtime closes fails the same way at its next wait; a write already sent to Redis still finishes its invalidation first.
 - A loader that reads its own key fails fast with `IllegalStateException` when it does so before returning its future. If it does so after an I/O step, the call waits until `load-timeout`.
+- To degrade only on transient cache failures without catching everything, use `CacheFailures.recoverTransient(stage) { fallback(it) }` (or `recoverTransientCompose` for an async `CompletionStage` fallback) from `cocache-core`: it unwraps `CompletionException` / `ExecutionException` before checking `CacheFailures.isTransient`, and propagates non-transient failures (`Error`, `CancellationException`, `InterruptedException`, `ForeignFormatException`, loader exceptions) unwrapped. Don't blindly retry non-idempotent writes when `CacheWriteException.outcomeUnknown` is `true` ([reading: present, absent, or unknown](./caches.md#unknown)).
 
 ## Spring Cache {#spring-cache}
 

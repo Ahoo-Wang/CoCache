@@ -4,7 +4,7 @@
 
 ## How
 
-<!-- Key design decisions. If coherence, storage, codec or proxy behavior changes, update docs/architecture.md. -->
+<!-- Key design decisions. If coherence, storage, codec, proxy, or Spring wiring behavior changes, update docs/architecture.md. -->
 
 ## Checklist
 

@@ -48,7 +48,7 @@ SetStoreSpec<String, String> roomMembersSpec() {
 
 :::
 
-spec 设置 `elementCodec`，即单个元素的编解码。没有编解码 bean 的接口用应用的 Jackson `ObjectMapper` 把元素编码为 JSON。`SetStore` 没有数据源：它的接口上写 `@CoCache(loader)` 或 `source = EXTERNAL` 让启动失败。创建它需要支持集合的后端；Redis 与内存后端都支持。
+spec 设置 `elementCodec`，即单个元素的编解码（`SetStoreSpec` 不提供 `ttlOf` 或 `keyFilter`）。没有编解码 bean 的接口用应用的 Jackson `ObjectMapper` 把元素编码为 JSON。`SetStore` 没有数据源，也没有 `unknownRead`：它的接口上写 `@CoCache(loader)`、`source = EXTERNAL` 或 `unknownRead = ABSENT` 让启动失败；存在匹配的 `CacheLoader<K, Set<E>>` 或 `AsyncCacheLoader<K, Set<E>>` bean 时启动告警（见[集合属于数据库时](#database-sets)）。创建它需要支持集合的后端；Redis 与内存后端都支持。
 
 只读取它的实例可以把它声明为只读（`@CoCache(readOnly = true)`、spec 中的 `readOnly = true`，或 `cocache.caches.[name].read-only: true`）：读取与失效照旧，`add`、`remove`、`clear`、`put` 与 `putAll` 在改变任何东西之前抛出 `UnsupportedOperationException`，实例的 Redis 用户只需要对它的 key 有读权限。见[只读实例](./store.md#read-only)。
 
@@ -62,8 +62,8 @@ online.clear(roomId)                      // 删除集合
 val members: Set<String> = online[roomId] // 不存在时为空集合
 ```
 
-- **没有 `invalidate`**：`clear` 删除集合。空集合存为没有 key，所以 `put(key, emptySet())` 等同于 `clear(key)`，`putAll` 对每一项遵循同样的规则。
-- **`add` 与 `remove` 在 Redis 中原子执行。** 两个实例同时添加不同的成员，两者都会生效。每次写入都从每个实例的 L2 中丢弃这个集合，本实例的下一次读取能看到它。
+- **没有 `invalidate`**：`clear` 删除集合。空集合存为没有 key，所以 `put(key, emptySet())` 等同于 `clear(key)`，`putAll` 对每一项遵循同样的规则。`put(key, value, ttl)` 与 `putAll(entries, ttl)` 指定寿命（收敛到 `[1 毫秒, 100 年]`）。
+- **`add` 与 `remove` 在 Redis 中原子执行。** 两个实例同时添加不同的成员，两者都会生效。传入空集合什么也不做（只读 `SetStore` 上仍会先拒绝写入）。每次写入都从每个实例的 L2 中丢弃这个集合，本实例的下一次读取能看到它。
 - **TTL 默认永不过期。** 设置了 TTL 时，每次 `add` 或 `remove` 都会重设到期时间。不存在的集合在 L2 中至多保留 `absent-ttl`（10 秒）。
 - **每个元素**在 Redis 中存为一个 hash 字段，所以集合的大小受 Redis 限制，而不受单个 key 的值大小限制（见 [Redis 内存](../operations/index.md#sizing-redis)）。
 

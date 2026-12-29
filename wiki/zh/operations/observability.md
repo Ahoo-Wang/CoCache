@@ -26,7 +26,7 @@ Prometheus 名称遵循 Micrometer 的约定：`cocache.misses` 变为 `cocache_
 
 | 指标 | 类型 | 计数对象 |
 |------|------|----------|
-| `cocache.misses` | counter | L2 未命中的读取，按调用计数，在合并同一 key 的并发未命中之前。不含 `KeyFilter` 直接回答的读取。`SetStore` 上是 L1 中没有该集合的读取 |
+| `cocache.misses` | counter | L2 未命中的读取，按 key 计数，在合并同一 key 的并发未命中之前。不含 `KeyFilter` 直接回答的读取。`SetStore` 口径相同 |
 | `cocache.hits{level=l2}` | counter | 由 L2 回答的读取，包括负缓存。只在 `cocache.metrics.local-hits=true` 时注册 |
 | `cocache.hits{level=l1}` | counter | 由 L1 回答的 L2 未命中，包括负缓存 |
 | `cocache.filtered` | counter | `KeyFilter` 判定“不存在”的读取，不访问 Redis |
@@ -60,7 +60,7 @@ L2 命中计数**默认关闭**：它给每次 L2 命中（最热的路径）加
 | `cocache.fill.unversioned.absent` | counter | `VersionedCache` 的带版本数据源返回普通 `null`、而 Redis 中该 key 是带版本的内容的加载。Redis 拒绝这个负缓存，读取返回“不存在”，下一次未命中再次加载。删除应表达为 `Versioned(null, version)`（[带版本的数据源](../guide/versioned-cache.md#versioned-loaders)）。每个缓存的第一次记录告警 |
 | `cocache.stale.discards` | counter | 读取期间该 key 发生了失效，或（带版本的缓存）L2 中已是比这次填充更新的版本（如 loader 读到落后的从库），因而被丢弃的 L2 填充。这是 L2 栅栏在起作用 |
 | `cocache.reclaims` | counter | 本实例无法解码的 L1 值（外来内容或编解码失败）。随后由单独的 reclaim 脚本在值未变的前提下把它转为 lease，本实例再回源 |
-| `cocache.unknown.formats` | counter | 以比本实例更新的线格式写入、或带本实例不认识的必须理解的标志位的 L1 值：有数据源的读取绕过它回源，不覆盖任何内容；外部来源的 `Cache` 上不带 loader 的读取把该 key 当作未填充；权威类型的读取失败（`CacheReadException`）。另外还有：没有数据源的读取遇到的读不懂的内容（读取抛出 `CacheReadException`）；落在读不懂的内容上而被拒绝的 `SetStore.add` / `remove`、`putIfMatch` / `deleteIfMatch`、`putIfNewer` / `invalidateIfNewer` / `deleteIfNewer` 与 `evict`（抛出 `CacheWriteException`，同时计入 `cocache.write.failures`）；以及读到读不懂的内容的 `getIfChanged` |
+| `cocache.unknown.formats` | counter | 以比本实例更新的线格式写入、或带本实例不认识的必须理解的标志位的 L1 值：有数据源的读取绕过它回源，不覆盖任何内容；外部来源的 `Cache` 上不带 loader 的读取把该 key 当作未填充；权威类型的读取失败（`CacheReadException`）。另外还有：没有数据源的读取遇到的读不懂的内容（读取抛出 `CacheReadException`）；落在读不懂的内容上而被拒绝的 `SetStore.add` / `remove`、`putIfMatch` / `deleteIfMatch`、`putIfNewer` / `invalidateIfNewer` / `deleteIfNewer` 与 `evict`（抛出 `CacheWriteException`，同时计入 `cocache.write.failures`）；以及读到读不懂的内容的 `getIfChanged` / `getRemoteWithDigest` |
 
 ### 写入、失效与通道 {#metrics-writes}
 
@@ -194,7 +194,7 @@ management:
 | `DELETE /actuator/cocache/{name}/{key}` | 按类型[删除一个 key](#invalidate-key)；`?purge=true` 清除带版本的 key | **所有实例** |
 | `POST /actuator/cocache/{name}/{key}` | 为一个 key [只广播失效](#broadcast-key)：各实例丢掉 L2 副本，Redis 不变 | **所有实例** |
 
-`{name}` 是缓存名。缓存不存在时，`GET`、`DELETE` 与 `POST` 都返回 `404`，不做任何修改。`DELETE /actuator/cocache/{name}` 成功时返回 `204`，按 key 的 `DELETE` 与 `POST` 成功时返回 `200` 及结果。`DELETE` 与 `POST` 是写操作：`management.endpoint.cocache.access: read-only` 时只剩 `GET` 请求。空的 `{key}` 以 `400` 拒绝。Spring 会去掉空的路径段与首尾空白，因此含 `//`、首尾 `/` 或首尾空格的 key 无法经端点精确寻址。
+`{name}` 是缓存名。缓存不存在时，`GET`、`DELETE` 与 `POST` 都返回 `404`，不做任何修改。`DELETE /actuator/cocache/{name}` 成功时返回 `204`，按 key 的 `DELETE` 与 `POST` 成功时返回 `200` 及结果。`DELETE` 与 `POST` 是写操作：`management.endpoint.cocache.access: read-only` 时只剩 `GET` 请求；对本实例声明为[`只读`](../guide/store.md#read-only)的缓存执行按 key `DELETE` / `POST` 返回 `400`（请改在可写实例上执行）。不合法的 `{key}`（空串、以 `{keyPrefix}{namespace}:` 开头的完整存储 key，或含未配对的 UTF-16 代理）以 `400` 拒绝。Spring 会去掉空的路径段与首尾空白，因此含 `//`、首尾 `/` 或首尾空格的 key 无法经端点精确寻址。
 
 缓存报告：
 
@@ -233,9 +233,23 @@ management:
 }
 ```
 
-`type` 是缓存的 API 类型（`Cache`、`VersionedCache`、`Store`、`VersionedStore` 或 `SetStore`）。`keyPrefix` 与 `namespace` 是缓存的 keyspace（`CacheAdmin.keyspace`），已应用 [`cocache.key-prefix`](../guide/configuration.md#key-prefix) 与 `cocache.caches.[name].key-prefix`：它的 Redis key 是 `{keyPrefix}{namespace}:{key}`，`{key}` 是[编码后的 key](#encoded-key)。拼存储 key 与 [ACL](./index.md#acl) 的 key 模式时用它们，不必为每个缓存另外记录前缀。`layered: false` 表示缓存直接经 `CacheRuntime.create` 创建，配置对它不生效，`ignoredConfiguration` 列出指向它的 `cocache.caches.[name]` 条目（[CoCacheFactory](../guide/caches.md#factory)）。
+- **标识与布局：** `type` 是缓存的 API 类型（`Cache`、`VersionedCache`、`Store`、`VersionedStore` 或 `SetStore`）。`keyPrefix` 与 `namespace` 是缓存的 keyspace（`CacheAdmin.keyspace`），已应用 [`cocache.key-prefix`](../guide/configuration.md#key-prefix) 与 `cocache.caches.[name].key-prefix`：Redis key 为 `{keyPrefix}{namespace}:{key}`，`{key}` 是[编码后的 key](#encoded-key)。拼存储 key 与 [ACL](./index.md#acl) 的 key 模式时用它们，不必为每个缓存另外记录前缀。`layered: false` 表示缓存直接经 `CacheRuntime.create` 创建（配置不生效），`ignoredConfiguration` 列出指向它的 `cocache.caches.[name]` 条目（[CoCacheFactory](../guide/caches.md#factory)）。
+- **策略与跳过项：** `policy` 按[策略配置项](../guide/configuration.md#policy-properties)顺序列出适用字段的生效值、`source`（见[来源](../guide/configuration.md#policy-report)）及可选 `detail`（被 `cocache.overrides` 收紧前的值、定制器类名、库的锁定或约束，或校验连锁关闭 `refresh-window` 的原因）。类路径上有 `spring-tx`（且无自定义 `FillObserver` bean）时，`policy` 末尾是 `invalidate-fills-on-rollback` 与 `fill-in-transaction`。`skippedConfiguration` 列出跳过的全局层条目，含 `layer` 与 `reason`（不适用、不允许或被锁定）。未分层的缓存两个列表均为空。
+- **指标：** `loads` 与 `loadNanos` 对应 `cocache.loads` 计时器。`metrics` 下多数键与 `cocache.*` 指标名直接对应，名称不同的映射如下：
 
-`policy` 按[策略配置项](../guide/configuration.md#policy-properties)的顺序列出适用于该缓存的每个字段的生效值与来源层（`source`，见[来源](../guide/configuration.md#policy-report)）。`detail` 出现时给出补充：被 `cocache.overrides` 收紧之前的值、定制器的类、约束改变了它的库，或校验连锁关闭提前刷新窗口的原因。classpath 上有 `spring-tx`（且应用没有声明 `FillObserver` bean）时，`policy` 末尾是 `invalidate-fills-on-rollback` 与 `fill-in-transaction`。`skippedConfiguration` 列出对这个缓存跳过的全局层条目，含 `layer` 与 `reason`：不适用于它的类型、该层不允许，或被库锁定。未分层的缓存两个列表都为空。`metrics` 的字段与指标一一对应：`localHits` 是 `cocache.hits{level=l2}`（只在开启 L2 命中计数时出现），`remoteHits` 是 `cocache.hits{level=l1}`，`loadRejected` 是 `cocache.load.rejections`，`fillRejected` 是 `cocache.fill.rejections`，`staleFillsDiscarded` 是 `cocache.stale.discards`，`refreshRejected` 是 `cocache.refresh.rejections`，`loadTimeouts` 是 `cocache.load.timeouts`，`staleVersions` 是 `cocache.versioned.stale`，`typeMismatches` 是 `cocache.type.mismatch`，`readsUnknown` 是 `cocache.reads.unknown`，`unversionedAbsentRefusals` 是 `cocache.fill.unversioned.absent`，`fillsGated` 是 `cocache.fills.gated`，`ttlClamped` 是 `cocache.ttl.clamped`，其余与指标名对应。`loads` 与 `loadNanos` 就是 timer `cocache.loads`。
+| 端点 `metrics` 字段 | Micrometer 指标 |
+|---------------------|-----------------|
+| `localHits`（仅 `cocache.metrics.local-hits=true` 时出现） | `cocache.hits{level=l2}` |
+| `remoteHits` | `cocache.hits{level=l1}` |
+| `loadRejected`、`fillRejected`、`refreshRejected` | `cocache.load.rejections`、`cocache.fill.rejections`、`cocache.refresh.rejections` |
+| `staleFillsDiscarded` | `cocache.stale.discards` |
+| `loadTimeouts` | `cocache.load.timeouts` |
+| `staleVersions` | `cocache.versioned.stale` |
+| `typeMismatches` | `cocache.type.mismatch` |
+| `readsUnknown` | `cocache.reads.unknown` |
+| `unversionedAbsentRefusals` | `cocache.fill.unversioned.absent` |
+| `fillsGated` | `cocache.fills.gated` |
+| `ttlClamped` | `cocache.ttl.clamped` |
 
 ### 编码后的 key {#encoded-key}
 

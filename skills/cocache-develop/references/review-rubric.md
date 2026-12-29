@@ -11,7 +11,7 @@ Use this rubric after resolving the actual diff and reading each changed cache d
 
 ## Write paths (highest severity)
 
-- A write path of cached data invalidates after the change is committed. Inside `@Transactional`, a direct `cache.invalidate` before or during the transaction is a defect; use `TransactionalInvalidator` or transaction-aware `@CacheEvict`.
+- A write path of cached data invalidates after the change is committed. Inside `@Transactional`, a direct `cache.invalidate` before or during the transaction is a defect; use `TransactionalInvalidator` or transaction-aware `@CacheEvict`. Plain Spring setups without Boot using `TransactionAwareSpringCacheManager` or `TransactionalInvalidator` also register `TransactionNestingListener` on each `ConfigurableTransactionManager` (and `TransactionalFillObserver()` on `CacheRuntime.Builder.fillObserver`).
 - A write path the diff adds or changes (repository method, SQL, job, consumer, admin endpoint) has a matching invalidation. Writers outside the application use `ExternalInvalidator` or the documented raw protocol, and delete before they publish.
 - `put` after a write is justified (the writer holds the final value); otherwise prefer `invalidate`. `put` is not expected to fill L2.
 - Several writers that read, change and write one `Store` value use `getRemoteWithDigest` / `getIfChanged` / `putIfMatch` / `deleteIfMatch`, not `put`; ordered writers use a versioned type with `putIfNewer`.
@@ -26,6 +26,7 @@ Use this rubric after resolving the actual diff and reading each changed cache d
 - The loader reads the primary, does not read its own cache for the same key, and overrides `loadAll` with a batch query when `getAll` is used.
 - Negative caching is intended: code that creates a row invalidates its key, or `absent-ttl` is short enough.
 - The key type overrides `toString()` (data class, record) or has an injective `keyExpression`/`KeyEncoder`; a hot-path `keyExpression` is noted as a cost.
+- Reactive/WebFlux handlers use `suspending()` / `async()` (or return `Mono` / `CompletableFuture` on `@Cacheable(sync = true)`) instead of blocking event-loop threads on the sync view, and offload synchronous `JoinView` / `JoinCache` calls via `withContext(Dispatchers.IO)`.
 
 ## Shapes
 
@@ -36,14 +37,14 @@ Use this rubric after resolving the actual diff and reading each changed cache d
 
 ## Configuration and compatibility
 
-- Properties exist in the resolved version and sit in the right layer: `cocache.defaults.cache.*` / `.store.*` fill only fields the declaration leaves unwritten, `cocache.overrides.*` only tightens staleness bounds, `read-failure`, `fill-in-transaction` and `invalidate-fills-on-rollback`, and only `cocache.caches.[name]` sets `unknown-read`, `key-prefix`, `unlock` or an authoritative `ttl`. Every duration has a unit; sentinels are `forever`, `off`, `unlimited`. Names under `cocache.caches` match declared caches.
+- Properties exist in the resolved version and sit in the right layer: `cocache.defaults.cache.*` / `.store.*` fill only fields the declaration leaves unwritten, `cocache.overrides.*` only tightens staleness bounds, `read-failure`, `fill-in-transaction` and `invalidate-fills-on-rollback`, and only `cocache.caches.[name]` sets `unknown-read`, `key-prefix`, `read-only` (authoritative types only), `unlock` or an authoritative `ttl`. Every duration has a unit; sentinels are `forever`, `off`, `unlimited`. Names under `cocache.caches` match declared caches without case-only duplicates.
 - `refresh-window` stays below `ttl - ttl-jitter` and `local-max-age`.
 - A change of `key-prefix`, `namespace`, cache name (when the namespace defaults to it), codec byte format or `channel-mode` is called out as not rolling-safe, with a switch plan.
 - Applications sharing a Redis use distinct key prefixes; authoritative types run on a Redis with a non-`allkeys-*` eviction policy and persistence.
 - Nothing outside CoCache reads or writes CoCache keys directly.
 - A library or other code that creates caches at runtime uses `CoCacheFactory` (and locks the fields its correctness depends on), not `runtime.create`, whose caches no `cocache.*` property reaches.
 - `cocache.backend=memory` is confined to tests and local profiles, never a deployed profile.
-- Retry, bulkhead and failure modes (`invalidate-failure`, `read-failure`, `unknownRead`, `load-max-concurrent`) match how callers handle `CacheWriteException`, `CacheReadException` and `SourceLoadRejectedException`.
+- Retry, bulkhead and failure modes (`invalidate-failure`, `read-failure`, `unknownRead`, `load-max-concurrent`) match how callers handle `CacheWriteException`, `CacheReadException` and `SourceLoadRejectedException` (prefer `CacheFailures.recoverTransient` / `isTransient` over catching generic exceptions or individual types).
 
 ## Tests and evidence
 

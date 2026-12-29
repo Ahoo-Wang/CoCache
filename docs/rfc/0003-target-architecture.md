@@ -61,24 +61,24 @@
 
 | 发现 | 证据 | 影响 |
 |------|------|------|
-| **同实例 `evict` 被并发读吞没**（对抗验证 C1） | [`DefaultCoherentCache.kt:423`](../../cocache-core/src/main/kotlin/me/ahoo/cache/consistency/DefaultCoherentCache.kt) 只在 `DEL` 之前递增一次失效戳。另一个线程在递增之后取戳、在 `DEL` 之前读到 L1 旧值，它的 L2 填充能通过前后两次校验；本实例发出的事件又会被自己过滤 | 该实例 L2 的旧值持续到 `clientSideTtl` 或 TTL（默认 1 h）。违反 G2 |
-| **`setCache` 写 L2 没有戳保护**（对抗验证 C1） | [`DefaultCoherentCache.kt:362`](../../cocache-core/src/main/kotlin/me/ahoo/cache/consistency/DefaultCoherentCache.kt)：戳 → 写 L1 → 写 L2。另一实例更晚写入 L1 的事件如果在“写 L1”与“写 L2”之间到达，或者本实例的并发读在写 L1 之前读到旧值，L2 都会留下旧值 | 同上 |
+| **同实例 `evict` 被并发读吞没**（对抗验证 C1） | `DefaultCoherentCache.kt:423` 只在 `DEL` 之前递增一次失效戳。另一个线程在递增之后取戳、在 `DEL` 之前读到 L1 旧值，它的 L2 填充能通过前后两次校验；本实例发出的事件又会被自己过滤 | 该实例 L2 的旧值持续到 `clientSideTtl` 或 TTL（默认 1 h）。违反 G2 |
+| **`setCache` 写 L2 没有戳保护**（对抗验证 C1） | `DefaultCoherentCache.kt:362`：戳 → 写 L1 → 写 L2。另一实例更晚写入 L1 的事件如果在“写 L1”与“写 L2”之间到达，或者本实例的并发读在写 L1 之前读到旧值，L2 都会留下旧值 | 同上 |
 | 跨实例写回竞态只能靠 TTL 收敛 | architecture.md §5“已知的固有窗口”；`InvalidationStamps` 只在进程内有效 | 违反 A1。默认 TTL 不能放长，`FOREVER` 只能靠显式失效 |
-| 失效与广播分两次执行 | 先 `distributedCache.evict` 再 `publish`；[`RedisCacheEvictedEventBus.kt:56`](../../cocache-spring-redis/src/main/kotlin/me/ahoo/cache/spring/redis/RedisCacheEvictedEventBus.kt) 发布失败只计数 | 违反 A3。其它实例的 L2 陈旧到 `clientSideTtl` 或 TTL |
-| L1 失败降级后，L2 仍以完整 TTL 填充 | `writeBack` 在 L1 `setCache` 被降级吞掉之后照常写 L2（[`DefaultCoherentCache.kt:319`](../../cocache-core/src/main/kotlin/me/ahoo/cache/consistency/DefaultCoherentCache.kt)） | 如果 Redis 故障时 Pub/Sub 连接没有断开，失效发不出去，`onReset` 也不会触发，L2 陈旧度的上界退化为 TTL |
+| 失效与广播分两次执行 | 先 `distributedCache.evict` 再 `publish`；`RedisCacheEvictedEventBus.kt:56` 发布失败只计数 | 违反 A3。其它实例的 L2 陈旧到 `clientSideTtl` 或 TTL |
+| L1 失败降级后，L2 仍以完整 TTL 填充 | `writeBack` 在 L1 `setCache` 被降级吞掉之后照常写 L2（`DefaultCoherentCache.kt:319`） | 如果 Redis 故障时 Pub/Sub 连接没有断开，失效发不出去，`onReset` 也不会触发，L2 陈旧度的上界退化为 TTL |
 | 写回保护有三种形态 | 写后复核后的 `invalidate`、Set 的 `fillCache` + `evictIfUnchanged`、RFC 0001 准备再加的 lease | 每种形态都要单独证明、单独测试；Set 已经因此有了专用 SPI |
 | 集合元素写入与数据源语义冲突 | `addElements` 在 key 不存在时直接创建集合，不经过数据源；增量操作与数据库中的写入顺序无关 | 若集合的真实数据在数据源中，L1 会长期只保存部分元素，或因增量操作乱序留下已删除的元素（§4.8 重新定义） |
-| 带内哨兵 | `_nil_` 字符串、Hash 单字段、Set 单成员；[`SetToSetCodecExecutor.kt:133`](../../cocache-spring-redis/src/main/kotlin/me/ahoo/cache/spring/redis/codec/SetToSetCodecExecutor.kt) 禁止元素等于哨兵；自定义哨兵需要全集群同时切换 | 类型混淆隐患；RFC 0001 的 lease 标记还要在每种 codec 里再加一个带内形态 |
-| 时间精度 | `TTL` 秒级回读，`ttlSecondsOf` 的 `coerceAtLeast(1)`（[`AbstractCodecExecutor.kt:218`](../../cocache-spring-redis/src/main/kotlin/me/ahoo/cache/spring/redis/codec/AbstractCodecExecutor.kt)）；TCK 需要 `Offset.offset(1)` | ±1 s 漂移；短 TTL（例如 1–2 s 的负缓存）的语义不精确 |
+| 带内哨兵 | `_nil_` 字符串、Hash 单字段、Set 单成员；`SetToSetCodecExecutor.kt:133` 禁止元素等于哨兵；自定义哨兵需要全集群同时切换 | 类型混淆隐患；RFC 0001 的 lease 标记还要在每种 codec 里再加一个带内形态 |
+| 时间精度 | `TTL` 秒级回读，`ttlSecondsOf` 的 `coerceAtLeast(1)`（`AbstractCodecExecutor.kt:218`）；TCK 需要 `Offset.offset(1)` | ±1 s 漂移；短 TTL（例如 1–2 s 的负缓存）的语义不精确 |
 
 ### 2.2 性能
 
 | 发现 | 证据 | 影响 |
 |------|------|------|
-| **JMH 测不到用户真实的命中路径** | 基准直接调用 `DefaultCoherentCache`（[`RedisCacheBenchmark.kt:77`](../../cocache-spring-redis/src/jmh/kotlin/me/ahoo/cache/spring/redis/RedisCacheBenchmark.kt)）；用户调用经过 JDK 动态代理，有 `declaringClass` 分支和 `Method.invoke`（[`CacheInvocationHandler.kt:62`](../../cocache-core/src/main/kotlin/me/ahoo/cache/proxy/CacheInvocationHandler.kt)） | G3 有盲区：被精细优化的路径不是用户实际走的路径 |
+| **JMH 测不到用户真实的命中路径** | 基准直接调用 `DefaultCoherentCache`（`RedisCacheBenchmark.kt:77`）；用户调用经过 JDK 动态代理，有 `declaringClass` 分支和 `Method.invoke`（`CacheInvocationHandler.kt:62`） | G3 有盲区：被精细优化的路径不是用户实际走的路径 |
 | L2 可替换导致多一层接口分发 | `ClientSideCache` 接口；example 里同时存在 `MapClientSideCache` 与 Caffeine 两种实现 | 同一进程加载多种实现后，调用点变成多态 |
 | 写入、失效各 2 次往返 | `SET`/`DEL` 与 `PUBLISH` 分开 | 写入延迟翻倍 |
-| 批量读需要专用连接 | `executePipelined`（[`AbstractCodecExecutor.kt:136`](../../cocache-spring-redis/src/main/kotlin/me/ahoo/cache/spring/redis/codec/AbstractCodecExecutor.kt)），pipeline 内只能用 EVAL | 这是 Spring Data Redis 抽象的限制，Redis 和 Lettuce 本身没有这个限制 |
+| 批量读需要专用连接 | `executePipelined`（`AbstractCodecExecutor.kt:136`），pipeline 内只能用 EVAL | 这是 Spring Data Redis 抽象的限制，Redis 和 Lettuce 本身没有这个限制 |
 | 跨实例重复回源 | 非目标“各实例独立合并回源” | 热点 key 过期时，N 个实例同时回源 N 次 |
 | 批量读绕过 SingleFlight | architecture.md §4.2 | 同一 key 的单 key 读与批量读会各自回源 |
 | L2 命中计数默认关闭 | `recordClientSideHits` | 最重要的命中率指标默认缺失 |
@@ -88,8 +88,8 @@
 | 发现 | 证据 |
 |------|------|
 | 9 种工厂接口 | `CacheFactory`、`CoherentCacheFactory`、`CacheProxyFactory`、`ClientSideCacheFactory`、`DistributedCacheFactory`、`CacheSourceFactory`、`KeyConverterFactory`、`JoinKeyExtractorFactory`、`JoinCacheProxyFactory` |
-| 字符串约定式装配 | `{cacheName}.ClientSideCache` 等 5 种后缀（[`AbstractCacheFactory.kt:39`](../../cocache-spring/src/main/kotlin/me/ahoo/cache/spring/AbstractCacheFactory.kt)）；“有状态组件只按名称解析”需要靠文档提醒 |
-| codec 组合爆炸 | `CodecExecutor` 把 Redis 命令和序列化耦合在一起：String/Hash/Set × String/Object/JSON；Hash 负缓存还存了一个没人读的写入时间（[`HashCodecExecutor.kt:48`](../../cocache-spring-redis/src/main/kotlin/me/ahoo/cache/spring/redis/codec/HashCodecExecutor.kt)） |
+| 字符串约定式装配 | `{cacheName}.ClientSideCache` 等 5 种后缀（`AbstractCacheFactory.kt:39`）；“有状态组件只按名称解析”需要靠文档提醒 |
+| codec 组合爆炸 | `CodecExecutor` 把 Redis 命令和序列化耦合在一起：String/Hash/Set × String/Object/JSON；Hash 负缓存还存了一个没人读的写入时间（`HashCodecExecutor.kt:48`） |
 | 用户 API 的三态返回 | `getCache(): CacheValue?` 中 `null` 与 `MissingValue` 的区别需要 KDoc 专门解释；`set(key, ttlAt, value)` 暴露绝对时间 |
 | 配置分散在四处 | `@CoCache`（TTL）、`@CaffeineCache`（L2）、`cocache.redis.*`（降级、哨兵、通道）、`cocache.load.*`（回源并发） |
 | core 依赖过重 | core 用 `implementation` 依赖 `spring-expression`，用 `api` 依赖 `kotlin-reflect`；API 模块里有静态线程 |

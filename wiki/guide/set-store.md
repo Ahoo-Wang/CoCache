@@ -48,7 +48,7 @@ SetStoreSpec<String, String> roomMembersSpec() {
 
 :::
 
-A spec sets `elementCodec`, the codec of one element. An interface without a codec bean encodes elements as JSON with your application's Jackson `ObjectMapper`. A `SetStore` has no source: `@CoCache(loader)` or `source = EXTERNAL` on its interface fails startup. Creating one needs a backend that supports sets; Redis and the in-memory backend do.
+A spec sets `elementCodec`, the codec of one element (a `SetStoreSpec` has no `ttlOf` or `keyFilter`). An interface without a codec bean encodes elements as JSON with your application's Jackson `ObjectMapper`. A `SetStore` has no source and no `unknownRead`: `@CoCache(loader)`, `source = EXTERNAL` or `unknownRead = ABSENT` on its interface fails startup, and a matching `CacheLoader<K, Set<E>>` or `AsyncCacheLoader<K, Set<E>>` bean logs a startup warning ([when the set belongs to your database](#database-sets)). Creating one needs a backend that supports sets; Redis and the in-memory backend do.
 
 Instances that only read it can declare it read-only (`@CoCache(readOnly = true)`, `readOnly = true` in the spec, or `cocache.caches.[name].read-only: true`): reads and invalidations work as before, `add`, `remove`, `clear`, `put` and `putAll` throw `UnsupportedOperationException` before anything changes, and the instance's Redis user needs only read permission on its keys. See [read-only instances](./store.md#read-only).
 
@@ -62,8 +62,8 @@ online.clear(roomId)                      // deletes the set
 val members: Set<String> = online[roomId] // empty set when absent
 ```
 
-- **No `invalidate`**: `clear` deletes the set. An empty set is stored as no key, so `put(key, emptySet())` equals `clear(key)`, and `putAll` follows the same rule for each entry.
-- **`add` and `remove` are atomic in Redis.** Two instances adding different members at the same time both win. Every write drops the set from every instance's L2, and this instance's next read sees it.
+- **No `invalidate`**: `clear` deletes the set. An empty set is stored as no key, so `put(key, emptySet())` equals `clear(key)`, and `putAll` follows the same rule for each entry. `put(key, value, ttl)` and `putAll(entries, ttl)` set an explicit lifetime (bounded to `[1 ms, 100 years]`).
+- **`add` and `remove` are atomic in Redis.** Two instances adding different members at the same time both win. Passing an empty collection does nothing (on a read-only `SetStore`, the write is still rejected first). Every write drops the set from every instance's L2, and this instance's next read sees it.
 - **TTL defaults to forever.** When you set one, each `add` or `remove` resets the expiry. An absent set stays in L2 for at most `absent-ttl` (10 s).
 - **Each element** is stored as one hash field in Redis, so a set's size is bounded by Redis, not by the value size of one key ([Redis memory](../operations/index.md#sizing-redis)).
 

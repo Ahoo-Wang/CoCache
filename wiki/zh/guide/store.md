@@ -99,7 +99,7 @@ flags.put("banner", "on", Duration.ofHours(1))     // 显式指定寿命
 flags.delete("dark-mode")                          // 同步完成；Redis 失败时抛出
 ```
 
-- `put` 与 `putAll` 覆盖 Redis、销毁加载 lease 并广播，每个实例因此丢弃自己的 L2 副本。它们不填充本实例的 L2；本地的下一次读取需要一次往返。
+- `put` 与 `putAll` 覆盖 Redis、销毁加载 lease 并广播，每个实例因此丢弃自己的 L2 副本。`put(key, value, ttl)` 与 `putAll(entries, ttl)` 指定寿命（收敛到 `[1 毫秒, 100 年]`）。它们不填充本实例的 L2；本地的下一次读取需要一次往返。
 - `delete` 在返回之前完成，否则抛出 `CacheWriteException`。它从不进入后台重试队列：对唯一副本延迟执行的删除可能删掉失败之后写入的值。删除必须扛住重试与乱序时，使用 [`VersionedStore`](./versioned-store.md) 与 `deleteIfNewer`。
 - 失败的 `put`、`putAll` 或 `delete` 无论结果如何都抛出。`CacheWriteException.outcomeUnknown` 说明它是否可能已经到达 Redis。重试 `put` 是一次新的后写者胜的写入。
 
@@ -130,8 +130,8 @@ fun update(key: String, change: (Document?) -> Document) {
 - **四者都绕过 L2。** 它们只读写 Redis，从不填充 L2。这个 store 的 L2 可能比 `getRemoteWithDigest` 或 `getIfChanged` 返回的更旧，旧不过 `local-max-age`。
 - **失败：** Redis 故障时 `getRemoteWithDigest` 与 `getIfChanged` 抛出 `CacheReadException`，与 `unknownRead` 无关，因为没有可以降级的答案。`putIfMatch` 与 `deleteIfMatch` 抛出 `CacheWriteException`。它们不是幂等的：异常的 `outcomeUnknown` 为 `true`（比如超时）时，先调用 `getRemoteWithDigest`（或 `getIfChanged`）；当前摘要等于 `Written` 本该返回的摘要，就说明写入已经生效。`outcomeUnknown = false` 表示写入没有发生。
 - **ABA：** 摘要相等只证明值是你读到的那一份，不证明其间什么都没发生。结果未知的写入可能迟到执行，匹配上之后又以相同内容写入的值；迟到的 `deleteIfMatch` 会删掉它。需要严格顺序的写入方使用 [`VersionedStore`](./versioned-store.md)。
-- **没有原子广播时**（`sharded` [频道模式](../operations/index.md#channel-mode)，或启动探测退回时），失效消息在脚本之后发布。写入在 Redis 中生效而发布失败时，调用抛出 `CacheWriteException`。重放同一个写入会返回 `Conflict(current)`，其中的摘要就是你自己的值的摘要（`deleteIfMatch` 则是当前没有值的冲突），CoCache 会再发一次失效消息，让其它实例丢弃旧副本。其它冲突不发布任何东西。
-- **读不懂的内容**不会被一个方法当作空值、被另一个方法当作值。更高版本的 CoCache 写入的值、集合、没有摘要的值（派生缓存写入的）、带版本的值、墓碑或被淘汰的带版本 key，都会让四者抛出异常（`cause` 为 `ForeignFormatException`），key 原样保留。编解码无法解码的值，或载荷与摘要不符的值，让 `getRemoteWithDigest` 与 `getIfChanged` 抛出；`putIfMatch` 与 `deleteIfMatch` 看不到编解码，所以在无法解码的值上只会返回 `Conflict`，从不改动它。本版本读不懂的格式的内容（比如其它程序写入的值）同样让它们抛出：它永远不算“没有值”，`putIfMatch(key, null, value)` 不会覆盖它。
+- **没有原子广播时**（`sharded` [频道模式](../operations/index.md#channel-mode)，或原子广播探测退回时），失效消息在脚本之后发布。写入在 Redis 中生效而发布失败时，调用抛出 `CacheWriteException`。重放同一个写入会返回 `Conflict(current)`，其中的摘要就是你自己的值的摘要（`deleteIfMatch` 则是当前没有值的冲突），CoCache 会再发一次失效消息，让其它实例丢弃旧副本。其它冲突不发布任何东西。
+- **读不懂的内容**不会被一个方法当作空值、被另一个方法当作值。更高版本的 CoCache 写入的值、集合、没有摘要的值（派生缓存写入的）、带版本的值、墓碑或被淘汰的带版本 key，都会让四者抛出异常（`cause` 为 `ForeignFormatException`），key 原样保留。编解码无法解码的值，或载荷与摘要不符的值，让 `getRemoteWithDigest` 与 `getIfChanged` 抛出；`putIfMatch` 与 `deleteIfMatch` 在 Redis 中执行、不调用编解码，所以在格式有效但编解码无法解码的值上仍照常比较保存的摘要（对 `expected = null` 或不匹配的摘要返回 `Conflict`）。本版本读不懂的格式的内容（比如其它程序写入的值）同样让它们抛出：它永远不算“没有值”，`putIfMatch(key, null, value)` 不会覆盖它。
 - **所有写入方都必须用 `putIfMatch`。** 普通的 `put` 不做检查，仍会压过并发的“读—改—写”。
 
 [异步视图](./async.md)与[挂起视图](./coroutines.md)有同样的方法。

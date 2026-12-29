@@ -43,7 +43,7 @@ write-behind（先写缓存、再异步落库）不适合任何类型：落库�
 | 错误 | 后果 | 怎么发现 |
 |------|------|----------|
 | 唯一副本声明成 `externallySourced()` 的 `Cache` | 默认 `ttl`（1 小时）之后过期；失败的 `invalidate` 稍后重试，可能删掉其间写入的值；Redis 驱逐检查不覆盖它 | 启动日志写出每个缓存的类型 |
-| 可重建的副本声明成 `Store` | Redis 丢了 key 之后读成“不存在”，直到有人重新写入；`delete` 失败抛出、不重试 | 存在匹配的 `CacheLoader` 或 `AsyncCacheLoader` bean 时启动告警 |
+| 可重建的副本声明成 `Store`、`VersionedStore` 或 `SetStore` | Redis 丢了 key 之后读成“不存在”（或空集合），直到有人重新写入；删除失败抛出、不重试 | 存在匹配的 `CacheLoader` 或 `AsyncCacheLoader` bean（`<K, V>`、`<K, Versioned<V>>` 或 `<K, Set<E>>`）时启动告警 |
 | `Cache` 的 loader 没有匹配到 | 启动失败：`Cache` 必须有 loader，或声明 `externallySourced()` | 异常信息写出接口名 |
 
 ## 接口式缓存 {#interface}
@@ -93,6 +93,7 @@ suspend fun profile(id: String): User? = userCache.get(id)
 | `source` | `LOADER` | 只用于 `Cache`。`CoCache.Source.EXTERNAL` 即 `externallySourced()`：值由调用方提供。不能与 `loader` 同时设置。 |
 | `codec` | `""` | `Codec` 的 bean 名。为空时取唯一的 `Codec<V>` 类型 bean，没有则用 Jackson。 |
 | `unknownRead` | `THROW` | 不带 loader 的读取遇到 Redis 故障（[`Unknown`](#unknown)）时返回什么：`CoCache.UnknownRead.ABSENT` 返回 `null`。只用于 `Store`、`VersionedStore` 与 `source = EXTERNAL` 的 `Cache`。 |
+| `readOnly` | `false` | 只用于权威类型（`Store`、`VersionedStore`、`SetStore`）。在应用内拒绝写入，Redis 上以只读脚本发出读取（见[只读实例](./store.md#read-only)）。用在 `Cache` 或 `VersionedCache` 上时启动失败。 |
 
 `CoCache.FOREVER` 只能用于 `ttl`（以及 `@CaffeineCache.expireAfterAccess`，表示关闭），用在其它时长属性上启动失败。`@CaffeineCache.maximumSize` 是条目数而不是时长，在它上面写 `FOREVER` 就是 `Long.MAX_VALUE` 个条目。只有 `ttlJitter` 与 `refreshWindow` 可以为 0；其它时长为 0，或任何时长为 `UNSET` 以外的负数，都会启动失败。
 
@@ -313,7 +314,7 @@ cacheSpec<String, Session>("SessionCache") {
 }
 ```
 
-返回非 `null` 时覆盖策略 `ttl`，且不加抖动；返回 `null` 时沿用策略。负缓存总是使用 `absentTtl`，墓碑使用 `tombstoneTtl`。`ttl` 配置项不影响 `ttlOf`，唯一的例外是 `Cache` 上的 `cocache.overrides.cache.ttl` 限制它的结果（见[覆盖](./configuration.md#field-layers)），计入 `cocache.ttl.clamped`。`StoreSpec`、`VersionedCacheSpec` 与 `VersionedStoreSpec` 同样接受 `ttlOf`。
+返回非 `null` 时覆盖策略 `ttl`，且不加抖动；返回 `null` 时沿用策略。负缓存总是使用 `absentTtl`，墓碑使用 `tombstoneTtl`。按调用给出的寿命（`ttlOf` 与写入时显式传入的 `ttl`）收敛到 `[1 毫秒, 100 年]`，毫秒粒度寿命（`ttl`、`absentTtl`、`localMaxAge`、`degradedLocalMaxAge`、`refreshWindow`、`lease.ttl`）上的亚毫秒正 `Duration` 会向上取整到 `1 毫秒`，不会截断为 0。`ttl` 配置项不影响 `ttlOf`，唯一的例外是 `Cache` 上的 `cocache.overrides.cache.ttl` 同时限制 `ttlOf` 的结果与写入时显式传入的 `ttl`（见[覆盖](./configuration.md#field-layers)），计入 `cocache.ttl.clamped`。`StoreSpec`、`VersionedCacheSpec` 与 `VersionedStoreSpec` 同样接受 `ttlOf`；`SetStoreSpec` 不支持。
 
 ## 拒绝不可能存在的 key {#key-filter}
 
@@ -323,7 +324,7 @@ cacheSpec<String, Session>("SessionCache") {
 keyFilter = KeyFilter { encodedKey -> !bloom.mightContain(encodedKey) }
 ```
 
-它接收[编码后的 key](#storage-keys)，不含 `{keyPrefix}{namespace}:`，只能拒绝确定不存在的 key。过滤器按编码后的 key 建立，key 前缀或命名空间改变之后照常回答。
+它接收[编码后的 key](#storage-keys)，不含 `{keyPrefix}{namespace}:`，只能拒绝确定不存在的 key。过滤器按编码后的 key 建立，key 前缀或命名空间改变之后照常回答。实现必须是本地、非阻塞的（异步视图在调用方线程上调用它）。可用于 `CacheSpec`、`VersionedCacheSpec`、`StoreSpec` 与 `VersionedStoreSpec`（`SetStoreSpec` 不支持）。
 
 ## 读取：存在、不存在与未知 {#unknown}
 
@@ -340,7 +341,7 @@ keyFilter = KeyFilter { encodedKey -> !bloom.mightContain(encodedKey) }
 `Lookup.Known` 是 `Present` 与 `Absent` 的密封父类型。只返回答案的读取以它为返回类型，在 `lookup` 会返回 `Unknown` 的情形抛出，所以匹配它的结果只需两种情形；`Store` 与 `VersionedStore` 上读取 Redis 此刻的值的 [`lookupRemote`](./store.md#reading) 就是这样的读取。对 `Lookup` 本身的匹配仍是上面三种情形。
 
 - **谁会得到 `Unknown`**：没有数据源的读取（`Store`、`VersionedStore`、`SetStore`，以及外部来源的 `Cache` 上不带 loader 的读取），以及设置了 `readFailure = THROW` 时带数据源的读取。默认情况下带数据源的读取改为从数据源加载。
-- **`unknownRead`** 设在 `CacheSpec`（只限外部来源）、`StoreSpec` 或 `VersionedStoreSpec` 上，决定不带 loader 的读取遇到 `Unknown` 时返回什么：`THROW`（默认），或 `ABSENT`：返回 `null`（`Lookup.Absent`）且什么也不缓存，下一次读取重新访问 Redis。它与 `get` 一样作用于 `getVersioned`，不作用于 `getRemoteWithDigest`、`getIfChanged`、`lookupRemote` 与带 loader 的读取，`SetStore` 没有它。在 spec 中、接口上的 `@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)`、[定制器](#customizer)或 `cocache.caches.[name].unknown-read` 中设置（见[配置](./configuration.md#policy-properties)），全局层都不设置它。
+- **`unknownRead`** 设在 `CacheSpec`（只限外部来源）、`StoreSpec` 或 `VersionedStoreSpec` 上，决定没有数据源的 `get`、`getAll`、`lookup` 与 `lookupAll`（及其异步、挂起视图）遇到 `Unknown` 时返回什么：`THROW`（默认），或 `ABSENT`：返回 `null`（`Lookup.Absent`）且什么也不缓存，下一次读取重新访问 Redis。它**不**作用于 `getVersioned`、`getRemoteWithDigest`、`getIfChanged`、`lookupRemote` 与带 loader 的读取（它们在 Redis 失败时都抛出 `CacheReadException`），`SetStore` 没有它。在 spec 中、接口上的 `@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)`、[定制器](#customizer)或 `cocache.caches.[name].unknown-read` 中设置（见[配置](./configuration.md#policy-properties)），全局层都不设置它。
 - **`getAll`** 先完成其余每个 key（释放 lease、写回加载结果），再抛出 `CacheReadException`：`unknownKeys` 是没有答案的 key，`partialResult` 是已经得到的值。`lookupAll(keys)` 改为对每个 key 返回一个 `Lookup`，不抛出。
 - 加载超时（`load-timeout`）与被拒绝的加载（`load-max-concurrent`）不是 Redis 故障：它们抛出各自的异常，`lookup` 也一样。
 - 每个 `Unknown` 计入 `cocache.reads.unknown`（含按 `ABSENT` 换算的），那次 Redis 故障本身计入 `cocache.remote.failures`。
@@ -353,18 +354,23 @@ keyFilter = KeyFilter { encodedKey -> !bloom.mightContain(encodedKey) }
 // 同步或挂起调用（内联函数：支持 suspend 与非局部 return）
 val user = CacheFailures.recoverTransient({ users[id] }) { fallback(id) }
 
-// 异步调用
+// 异步调用（后备逻辑本身返回 CompletionStage 时改用 recoverTransientCompose）
 val future = CacheFailures.recoverTransient(users.async().get(id)) { fallback(id) }
+val composed = CacheFailures.recoverTransientCompose(users.async().get(id)) { fallbackAsync(id) }
 ```
 
 ```java [Java]
 // 同步调用
 User user = CacheFailures.recoverTransient(() -> users.get(id), e -> fallback(id));
 
-// 异步调用（后备逻辑本身返回 CompletionStage 时改用 recoverTransientCompose）
+// 异步调用（后备逻辑需要阻塞或返回 CompletionStage 时改用 recoverTransientCompose）
 CompletableFuture<User> future = CacheFailures.recoverTransient(
     users.async().get(id),
     e -> fallback(id)
+);
+CompletableFuture<User> composed = CacheFailures.recoverTransientCompose(
+    users.async().get(id),
+    e -> fallbackAsync(id)
 );
 ```
 
@@ -431,7 +437,7 @@ fun revokedTokens(factory: CoCacheFactory, mapper: ObjectMapper): RevokedTokens 
 ```
 
 - `create(spec)` 返回与 spec 对应的类型（`storeSpec` 得到 `Store`，以此类推）；`create(type, spec)` 返回实现你的接口的代理。接口必须继承 spec 声明的那个类型，或这个类型的异步、挂起视图（`storeSpec` 对应 `SuspendingStore`），接口中重新声明的抽象方法都要对应这个类型的某个方法。类会被拒绝：用户 API 类型不供手写实现，应当用 `create(spec)` 创建缓存再委托给它。sealed 接口同样被拒绝，因为 JDK 代理不能实现它；继承它的非 sealed 接口可以。这些校验以及 JDK 自己对代理的检查都在创建缓存之前完成：被拒绝的接口不注册任何东西，用同一个 spec 和有效的接口重试照常成功。
-- **锁定。** 依赖某个字段或存储布局的库在创建时锁定它：`factory.create(spec) { lock(PolicyField.READ_TIMEOUT); lockLayout(LayoutField.KEY_PREFIX) }`。全局层于是跳过它，`cocache.caches.[name]` 的条目必须显式 `unlock` 它。见[锁定字段](./configuration.md#locks)。
+- **锁定与约束。** 依赖某个字段、不变量或存储布局的库在创建时声明 `Locks`：`lock(PolicyField.READ_TIMEOUT)` 与 `lockLayout(LayoutField.KEY_PREFIX)` 让全局层跳过它们（`cocache.caches.[name]` 必须在 `unlock` 中显式列出），`constrain(PolicyField.TTL) { it.finiteOr(Duration.ofMinutes(1)) }` 对生效值施加约束，`pin(PolicyField.UNKNOWN_READ, UnknownReadMode.ABSENT)` 锁定并固定字段使 `unlock` 也无法覆盖，而 `verify { … }` 在创建前检查生效后的 spec。见[锁定字段](./configuration.md#locks)。
 - **未分层的缓存。** 直接用 `CacheRuntime.create` 创建的缓存跳过所有配置层：定制器、`cocache.defaults`、`cocache.overrides` 与 `cocache.caches.[name]` 对它都不生效，也无法锁定。启动日志在这一行末尾标注 `unlayered: …`，端点报告 `layered: false`。指向它的 `cocache.caches.[name]` 在缓存创建时告警，并列在端点的 `ignoredConfiguration` 中；它不让启动失败，因为覆盖值常在事故中写下。库应经 `CoCacheFactory` 创建缓存。
 - **之后才创建的缓存。** 在启动之后、或在延迟初始化的 bean 中创建缓存的库，以 `CacheNameContributor` bean 发布它可能创建的缓存名（接口在 `cocache-spring` 中，库不必依赖 starter）。应用为这些缓存写下的 `cocache.caches.[name]` 于是通过[名称检查](./configuration.md#validation)，不再作为未声明的缓存让启动失败。
 - **权威缓存与 Redis 驱逐。** 有 starter 时，经 `CoCacheFactory` bean 创建的 `Store`、`VersionedStore` 或 `SetStore` 在创建时按 Redis 的 `maxmemory-policy` 检查：会让启动失败的风险让这次创建失败（见[驱逐检查](./configuration.md#eviction-check)）。不用 starter 的库在创建权威缓存之后自己检查，用 `cocache-redis` 中的同一规则：`StoreEvictionRisk.check(factory.runtime).requireSafe()`。它至多为每个主节点读一次 `INFO memory`，致命的风险抛出 `IllegalStateException`，否则返回结论：后端不是 Redis（看穿 `HookedBackend` 这样的包装）或没有权威缓存时为 `NotApplicable`，否则为 `Safe` 或需要记录的 `Risk`。可选参数设置 `volatile-*` 的处理方式（默认 `StoreEvictionRisk.Mode.WARN`），以及禁用 `INFO` 的 Redis 的假定策略。
@@ -472,7 +478,7 @@ CoCache 宁可启动失败，也不运行一个无法按声明工作的缓存。
 | 接口没有继承五种类型之一、继承了多个，或没有具体的类型参数；spec bean 的返回类型没有写出泛型 | key、loader 与编解码都由这些类型解析 |
 | 接口的抽象方法对应不上它所继承的类型的任何方法 | 否则调用会在运行时失败 |
 | `Cache` 没有匹配到 loader 也没有声明 `source = EXTERNAL`；`VersionedCache` 没有带版本的数据源；`CacheSpec` 没有数据来源或有多个 | 缓存必须说明数据从哪里来 |
-| `Store`、`VersionedStore`、`SetStore` 上设置了 `loader` 或 `source = EXTERNAL`；有数据源的 `CacheSpec` 上设置了 `unknownRead`；有 loader 的 `Cache`、`VersionedCache` 或 `SetStore` 上写了 `@CoCache(unknownRead = ABSENT)` | 这些类型没有数据源，或它们的读取不接受 `unknownRead` |
+| `Store`、`VersionedStore`、`SetStore` 上设置了 `loader` 或 `source = EXTERNAL`；`Cache` 或 `VersionedCache` 上写了 `@CoCache(readOnly = true)`；有数据源的 `CacheSpec` 上设置了 `unknownRead`；有 loader 的 `Cache`、`VersionedCache` 或 `SetStore` 上写了 `@CoCache(unknownRead = ABSENT)` | 这些类型没有数据源、读取时会写 Redis，或读取不接受 `unknownRead` |
 | 匹配到多个 `CacheLoader<K, V>` 或 `Codec<V>` bean | 静默挑一个可能用错数据源或格式 |
 | 后端的存储缺少这种类型需要的能力（见[能力](#spec-bean)） | 这种类型的操作无法工作 |
 | 墓碑永不过期的 `VersionedStore` | 每个删除过的 key 都会永远留在 Redis 中 |
@@ -481,7 +487,7 @@ CoCache 宁可启动失败，也不运行一个无法按声明工作的缓存。
 | 缓存名、前缀与 namespace 的组合或 bean 名重复 | 两个缓存会共享 key 或失效消息 |
 | namespace 不符合 `[A-Za-z0-9._-]+`，例如含 `:` | 它的 key 可能落进另一个 namespace 的范围；把前缀移到 `keyPrefix` |
 | `cocache.caches.[name]` 指向不存在的缓存，或含有不适用于该缓存类型的配置项（除非 `cocache.caches-validation: warn`） | 几乎总是拼写错误；见[配置参考](./configuration.md#validation) |
-| `cocache.caches.[name]` 设置了被库锁定的字段却没有在 `unlock` 中列出；定制器修改了被锁定的字段或数据来源 | 库依赖这个值（见[锁定](./configuration.md#locks)） |
+| `cocache.caches.[name]` 设置了被库锁定的字段却没有在 `unlock` 中列出，或设置了 / 在 `unlock` 中列出了被库 `pin` 固定的字段；定制器修改了被锁定的字段、被锁定的布局或数据来源 | 库依赖这个值（见[锁定](./configuration.md#locks)） |
 | 不带单位的时长配置项，如 `ttl: 60` | 写成 `60s`、`5m` 或 `PT2M`（见[时长](./configuration.md#durations)） |
 
-存在匹配的 `CacheLoader` 或 `AsyncCacheLoader` bean 的 `Store` 或 `VersionedStore` 接口可以启动，但会告警：这份数据也许应该是 `Cache`。key 类型的 `toString()` 检查发生在每种类型的 key 第一次编码时（无论是读取还是写入），而不是启动时。
+存在匹配的 `CacheLoader` 或 `AsyncCacheLoader` bean（`<K, V>`、`<K, Versioned<V>>` 或 `<K, Set<E>>`）的 `Store`、`VersionedStore` 或 `SetStore` 接口可以启动，但会告警：这份数据也许应该是 `Cache`、`VersionedCache` 或 `Cache<K, Set<E>>`。key 类型的 `toString()` 检查发生在每种类型的 key 第一次编码时（无论是读取还是写入），而不是启动时。

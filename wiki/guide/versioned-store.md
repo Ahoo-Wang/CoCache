@@ -52,7 +52,7 @@ VersionedStoreSpec<String, Status> deviceStatusSpec(ObjectMapper mapper) {
 
 :::
 
-A `VersionedStore` has no source: `@CoCache(loader)` or `source = EXTERNAL` on its interface fails startup. Creating one needs a backend that supports versioned writes; Redis and the in-memory backend do.
+A `VersionedStore` has no source: `@CoCache(loader)` or `source = EXTERNAL` on its interface fails startup. For a `VersionedStore` interface, startup logs a warning when a matching `CacheLoader<K, Versioned<V>>` or `AsyncCacheLoader<K, Versioned<V>>` bean exists: data that a versioned source can rebuild belongs in a [`VersionedCache`](./versioned-cache.md). Creating one needs a backend that supports versioned writes; Redis and the in-memory backend do.
 
 Instances that only read it can declare it read-only (`@CoCache(readOnly = true)`, `readOnly = true` in the spec, or `cocache.caches.[name].read-only: true`): reads and invalidations work as before, `putIfNewer`, `deleteIfNewer` and `purge` throw `UnsupportedOperationException` before anything changes, and the instance's Redis user needs only read permission on its keys. See [read-only instances](./store.md#read-only).
 
@@ -68,7 +68,7 @@ statuses.deleteIfNewer(deviceId, event.sequence) // a tombstone that refuses old
 statuses.getVersioned(deviceId)                  // Versioned(status, version), or null
 ```
 
-- `putIfNewer` writes only a version greater than the one in Redis, in one script, and returns `Written`. An equal version (a duplicate) or an older one (a late delivery) returns `Stale(current)` and changes nothing.
+- `putIfNewer` writes only a version greater than the one in Redis, in one script, and returns `Written`. An equal version (a duplicate) or an older one (a late delivery) returns `Stale(current)` and changes nothing. Versions are signed 64-bit integers and cannot be `Versioned.NO_VERSION` (`Long.MIN_VALUE`).
 - `deleteIfNewer` writes a **tombstone**: readers see the key as absent, and `putIfNewer` with that version or an older one returns `Stale`. A newer version can bring the key back.
 - Each write carries a writer id in the value's header, as a `Store`'s does.
 - Both writes take an optional lifetime: `putIfNewer(key, value, version, ttl)` and `deleteIfNewer(key, version, ttl)`. A `null` `ttl` means the policy's lifetime, as without it (`ttlOf` first; `tombstone-ttl` for a tombstone), so a writer whose lifetime is optional (`ttl: Duration?`) passes it straight through, with no branch.
@@ -84,7 +84,7 @@ statuses.getVersioned(deviceId)                  // Versioned(status, version), 
 
 ## Reading {#reading}
 
-A `VersionedStore` reads like a [`Store`](./store.md#reading): no load lease, a key Redis doesn't have (or a tombstone) is absent, and a Redis failure is [`Unknown`](./caches.md#unknown), which `unknownRead = ABSENT` turns into `null`. `getVersioned` returns the value with its version, or `null`.
+A `VersionedStore` reads like a [`Store`](./store.md#reading): no load lease, a key Redis doesn't have (or a tombstone) is absent, and a Redis failure is [`Unknown`](./caches.md#unknown), which `unknownRead = ABSENT` turns into `null` (`Absent`) for `get`, `getAll`, `lookup` and `lookupAll`. `getVersioned` returns the value with its version, or `null` for an absent key or tombstone, and **always throws `CacheReadException` on a Redis failure**, whatever `unknownRead` says.
 
 `lookupRemote(key)` asks Redis for its current answer, as on a [`Store`](./store.md#reading): one read, no L2, no lease, no coalescing, and a Redis failure throws `CacheReadException` whatever `unknownRead` says. It answers `Present` or `Absent`, and a tombstone is `Absent`. It doesn't return the version: `getVersioned` does, reading through L2 like `get`.
 

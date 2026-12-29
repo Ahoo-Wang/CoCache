@@ -45,10 +45,10 @@ flowchart BT
 | 模块 | 内容 |
 |------|------|
 | `cocache-api` | `ReadableCache` 之上的五种[缓存类型](../guide/caches.md#types)（`Cache`、`VersionedCache`、`Store`、`VersionedStore`、`SetStore`）及其异步视图与挂起视图、`Lookup`、`CacheLoader`、`Codec`、`CacheClock`、异常、注解（`@CoCache`、`@CaffeineCache`、`@JoinCacheable`）、`JoinView` / `JoinCache`，以及 `me.ahoo.cocache.api.spi` 中的后端 SPI。没有运行时依赖 |
-| `cocache-core` | 每种类型一个 spec（`CacheSpec`、`VersionedCacheSpec`、`StoreSpec`、`VersionedStoreSpec`、`SetStoreSpec`）、`CachePolicy`、`CacheRuntime`、引擎、`SingleFlight`、`InvalidationStamps`、`CacheAdmin` / `CacheMetrics`、`RetryPolicy`、`ExternalInvalidator`、`CacheProxies`、`SimpleJoinView` / `SimpleJoinCache`、`SuspendingCacheLoader`、`InMemoryBackend`、`TickingClock`、`ManualClock`。依赖 Caffeine 与 `kotlinx-coroutines-core`（`api` 依赖：引擎运行在协程上，挂起视图对外暴露它们） |
+| `cocache-core` | 每种类型一个 spec（`CacheSpec`、`VersionedCacheSpec`、`StoreSpec`、`VersionedStoreSpec`、`SetStoreSpec`）、`CachePolicy`、`CacheRuntime`、`CoCacheFactory`、`CacheFailures`、引擎、`SingleFlight`、`InvalidationStamps`、`CacheAdmin` / `CacheMetrics`、`RetryPolicy`、`ExternalInvalidator`、`CacheProxies`、`SimpleJoinView` / `SimpleJoinCache`、`SuspendingCacheLoader`、`InMemoryBackend`、`TickingClock`、`ManualClock`。依赖 Caffeine 与 `kotlinx-coroutines-core`（`api` 依赖：引擎运行在协程上，挂起视图对外暴露它们） |
 | `cocache-redis` | `RedisBackend`：Lua 脚本、线格式、Pub/Sub 与 Sharded Pub/Sub 通道。依赖 Lettuce，不依赖 Spring |
 | `cocache-codec-jackson` | `JacksonCodec`（Jackson 3，`tools.jackson`） |
-| `cocache-spring` | `CoCacheSpringCacheManager`、`TransactionalInvalidator`。供不使用 Boot 的 Spring 应用 |
+| `cocache-spring` | `CoCacheSpringCacheManager`、`TransactionAwareSpringCacheManager`、`DegradingCacheErrorHandler`、`TransactionalInvalidator`、`TransactionalFillObserver`、`TransactionNestingListener`、`CacheNameContributor`。供不使用 Boot 的 Spring 应用 |
 | `cocache-spring-boot-starter` | 自动配置、`@EnableCoCache`、注解翻译、spec bean 注册、`cocache.*` 配置项、actuator 端点、健康检查、Micrometer 绑定与 Spring Cache `sync` 检查 |
 | `cocache-test` | 已发布的 TCK：`BackendProtocolSpec`、`EngineSpec`、`SetEngineSpec`、`MultiNodeSpec`、`FaultSpec`、`VersionedSpec`、`L1Capability`、`CommandCancellation`、`CacheAccess`、`HookedBackend`、`Concurrency`、`Suspending` |
 | `cocache-bom` | 版本对齐 |
@@ -154,7 +154,7 @@ sequenceDiagram
 - **标志位**：bit 0–6 是必须理解的，bit 7 标记扩展区，扩展区只放旧读者可以忽略的信息。读者遇到不认识的必须理解的位（本版本为 bit 2–6），按更高格式处理。载荷偏移只由标志位决定，Lua 脚本与客户端用同一个函数计算。
 - **扩展区中的 TLV**：每个 TLV 为 `[类型：1 字节][长度：1–2 字节][值]`。长度小于 128 时用 1 字节；至多 32767 时用 2 字节，首字节为 `0x80 | (长度 >> 8)`。读者跳过不认识的类型。类型 1 是**写入标识**：24 字节，与令牌同形，每次写入新取一个。
 - **写入哪些段**：`Cache` 的值、lease 与负缓存都不带段，头部是 36 字节。权威类型的每个值都带写入标识（多 28 字节）。`Store` 的值另带摘要段（再多 32 字节，共 96 字节）。[带版本的](../guide/freshness.md#versioned-writes)值与墓碑带版本段，不带摘要段：`VersionedCache` 的值与所有墓碑只带版本，`VersionedStore` 的值带写入标识与版本。版本段中从不是 `Versioned.NO_VERSION`。
-- **摘要**：摘要段保存载荷的 SHA-256（`Digest`，带算法标识），由写入方在客户端计算。[条件读写](../guide/store.md#conditional-writes)只比较头部中的这些字节，Redis 只读 78 字节的头部（`GETRANGE`），不读整个值，也不计算摘要。拿到载荷的权威读取方（`Store` 或 `VersionedStore` 从 Redis 读取，或 `getIfChanged` 返回值）重算 SHA-256，不一致、或不带版本也不带摘要段的值都按损坏处理。`Cache` 或 `VersionedCache` 读到带摘要段的值时计入 `cocache.type.mismatch`，照常读取。带摘要段的值从不被回收、从不取得刷新令牌：它是某个 `Store` 的唯一副本。
+- **摘要**：摘要段保存载荷的 SHA-256（`Digest`，带算法标识），由写入方在客户端计算。[条件读写](../guide/store.md#conditional-writes)只比较头部中的这些字节，Redis 只读 78 字节的头部（`GETRANGE`），不读整个值，也不计算摘要。拿到载荷的权威读取方（`Store` 或 `VersionedStore` 从 Redis 读取，或 `getIfChanged` / `getRemoteWithDigest` 返回值）重算 SHA-256，不一致、或不带版本也不带摘要段的值都按损坏处理。`Cache` 或 `VersionedCache` 读到带摘要段的值时计入 `cocache.type.mismatch`，照常读取。带摘要段的值从不被回收、从不取得刷新令牌：它是某个 `Store` 的唯一副本。
 - **状态 `E`**：淘汰带版本的缓存的一个 key（端点的按 key `DELETE`）时保留它的版本：key 变为只有版本、没有载荷的 `E`（44 字节）。读取看到的是未命中，原地在其上取得 lease（保留版本与到期时间）；填充的版本不小于 `E` 的版本才写入，迟到的旧版本仍被拒绝。
 
 令牌 = 签发运行时的 `NodeId`（16 字节）+ 进程内序号（8 字节）。令牌由客户端构造、永不复用，被销毁的令牌不可能再次匹配。读取只对格式 2、没有不认识的必须理解的位的内容授予 lease 或刷新令牌，刷新令牌只授予没有摘要段的值（带版本的值照常授予）。填充只读核心头部与版本段（44 字节），释放只读 36 字节的核心头部。key 中带版本时，版本更旧（或没有版本）的填充被拒绝，脚本内清零它的令牌；版本相等时续期，不发失效消息；版本更新，或填充 `E` 时，写入并广播。

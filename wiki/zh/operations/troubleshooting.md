@@ -64,7 +64,7 @@ description: CoCache 生产问题的处理手册：陈旧值、命中率骤降�
 - **网络**。超时意味着代理、负载均衡或 NAT 丢弃了空闲或长连接，或者 Redis 过载。
 - **`command-timeout` 太小**。心跳等待 `PONG` 的上限是 `command-timeout`（默认 2 s）。
 - **Redis Cluster 的 `pubsub` 模式**。心跳失败时与单机相同，强制订阅连接重连，新连接可能落在另一个节点上。告警 `cannot force reconnect … rely on TCP keepalive` 现在只表示类路径上的 Lettuce 缺少 CoCache 调用的内部方法：这时半开连接会持续到 TCP keepalive 发现它，期间每次心跳都清空 L2。请使用 Spring Boot 管理的 Lettuce 版本。
-- **订阅没有得到确认**。`heartbeat.error` 为 `Unconfirmed subscriptions: …`。订阅连接断开、槽迁移或服务端退订之后，某个频道的订阅没有得到 Redis 确认：重连时 Redis 可能拒绝重新订阅（日志 `Re-subscribe failed`，如 `CROSSSLOT`、`BUSY`、`OOM`、`NOPERM`），`PING` 却照样成功。每次心跳都会清空这个频道上各缓存的 L2 并单独重新订阅它，直到得到确认。`CROSSSLOT` 在 Redis Cluster 的 `sharded` 模式下属于正常，下一次心跳即恢复；其余原因持续存在时，按 `resubscribe failed` 日志中的 Redis 应答处理。槽迁移的日志：`Invalidation channel[…] unsubscribed by server (slot migration) - reset subscribers and resubscribe.` 或 `Invalidation channel[…] - subscribed on […] but slot is owned by […] - reset subscribers and resubscribe.`
+- **订阅没有得到确认**。`heartbeat.error` 为 `Unconfirmed subscriptions: …`。订阅连接断开、槽迁移或服务端退订之后，某个频道的订阅没有得到 Redis 确认：重连时 Redis 可能拒绝 Lettuce 的自动重新订阅（Lettuce 记录 `Re-subscribe failed`，如 `CROSSSLOT`、`BUSY`、`OOM`、`NOPERM`），`PING` 却照样成功。每次心跳都会清空这个频道上各缓存的 L2 并单独重新订阅它（仍被拒绝时记录 `Invalidation channel[…] - resubscribe failed, retry on next heartbeat: …`），直到得到确认。`CROSSSLOT` 在 Redis Cluster 的 `sharded` 模式下属于正常，下一次心跳即恢复；其余原因持续存在时，按 `resubscribe failed` 日志中的 Redis 应答处理。槽迁移的日志：`Invalidation channel[…] unsubscribed by server (slot migration) - reset subscribers and resubscribe.` 或 `Invalidation channel[…] - subscribed on […] but slot is owned by […] - reset subscribers and resubscribe.`
 
 **处理**。允许 `PING`，修复网络路径，或调高 `cocache.redis.command-timeout`。调高 `cocache.redis.heartbeat` 会减少重置，但会推迟发现断开的连接。发布与 Redis 故障切换期间的重置属于正常。
 
@@ -162,7 +162,7 @@ description: CoCache 生产问题的处理手册：陈旧值、命中率骤降�
 **原因**。某个 L1 值无法解码：
 
 - **外来内容**（格式 `0` 或 `1`）：不是 CoCache 写入的内容，或本版本读不懂的格式，例如来自脚本，或者前缀与命名空间相同的另一个应用。
-- **编解码失败**（格式 `2`）：值的类发生了不兼容的变化（字段改名、类型变化），或者两个应用用不同的编解码器或值类型共享同一个缓存。
+- **编解码失败**（格式 `2`）：值的类发生了不兼容的变化（字段改名、类型变化）、编解码器把载荷解码为 `null`（例如 Jackson 解码 JSON `null`），或者两个应用用不同的编解码器或值类型共享同一个缓存。
 
 **CoCache 的行为**。没有数据源的读取（`Store`、`VersionedStore` 或 `SetStore`，或外部来源的 `Cache` 上不带 loader 的读取）无从重新加载，因此抛出 `CacheReadException`（`cause` 为 `ForeignFormatException`；回收可能删除唯一副本），key 保持原样，计入 `cocache.unknown.formats` 而不是 `cocache.reclaims`。在这类内容上调用 `SetStore.add` 或 `remove`、条件写入或按版本的写入、`evict` 同样失败，抛出 `CacheWriteException`，key 不变（`put` 会整体覆盖它）。有数据源的读取同样从不盲目删除。它请求 Redis：仅当 key 仍是它读到的那份字节时（在脚本内比较 SHA-1），才把 key 转为 lease。成功则回源并正常填充；key 在此期间变了，就不写 L1 直接回源。每次读取最多回收一次。
 
@@ -186,6 +186,7 @@ CoCache 对无法安全运行的配置快速失败，错误信息会指出问题
 | 错误信息（节选） | 原因 | 处理 |
 |------------------|------|------|
 | `cocache.caches configures undeclared caches [x]; declared caches: […]` | `cocache.caches.[name]` 中出现了不存在的缓存，通常是拼写错误。缓存名不区分大小写匹配 | 修正名称或删除该项。缓存由库在运行时创建时，由库以 `CacheNameContributor` bean 声明这个名称。`cocache.caches-validation: warn` 把它改为告警（见[校验](../guide/configuration.md#validation)） |
+| `cocache.caches contains keys that differ only in case: […]` | `cocache.caches` 下有两个只差大小写的条目对应同一个缓存名，例如 YAML 中的 `UserCache` 与环境变量中的 `usercache` | 每个缓存只用一种拼写（见[单个缓存](../guide/configuration.md#per-cache)） |
 | `cocache.defaults.cache.ttl: "60" needs a unit, e.g. 60s, 5m, PT2M.` / `… is not a duration; write it with a unit …` / `… must be positive; write unlimited for no limit.` | 时长没有单位（包括 `cocache.redis.*`）、哨兵值写错，或 `load-max-concurrent: 0` | 写上单位或哨兵值：`forever`、`off`、`unlimited`（见[时长](../guide/configuration.md#durations)） |
 | `cocache.caches sets unknown keys [cocache.caches.x.…]: misspelled, or not a per-cache key.` | 按缓存的配置项不是 CoCache 定义的键，通常是拼写错误（如 `ttl-forever`），或漏了前缀（如 `max-concurrent`，应为 `load-max-concurrent`）（见[策略配置项](../guide/configuration.md#policy-properties)） | 改正配置项。`cocache.caches-validation: warn` 只告警，该配置项不生效 |
 | `cocache.defaults sets unknown keys […]: misspelled, or a 6.x key: fields go under cocache.defaults.cache or cocache.defaults.store, and the key prefix is cocache.key-prefix.`（`cocache.overrides` 同理） | 全局层下 CoCache 没有定义的键：拼写错误，或 6.x 的键，如 `cocache.defaults.ttl`、`cocache.defaults.key-prefix` | 迁走它：字段放到 `cocache.defaults.cache` / `.store`（或 `cocache.overrides.cache` / `.store`）之下，前缀改为 `cocache.key-prefix`（见[升级](../guide/upgrade.md#configuration)）。`cocache.caches-validation: warn` 只告警，该配置项不生效 |

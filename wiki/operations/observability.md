@@ -26,7 +26,7 @@ Prometheus names follow Micrometer's conventions: `cocache.misses` becomes `coca
 
 | Meter | Type | Counts |
 |-------|------|--------|
-| `cocache.misses` | counter | Reads that missed L2, counted per call before concurrent misses for a key are coalesced. Reads answered by the `KeyFilter` are not included. For a `SetStore`: reads that found no set in L1. |
+| `cocache.misses` | counter | Reads that missed L2, counted per key before concurrent misses for a key are coalesced. Reads answered by the `KeyFilter` are not included. Applies equally to `SetStore`. |
 | `cocache.hits{level=l2}` | counter | Reads answered by L2, including negative entries. Registered only with `cocache.metrics.local-hits=true`. |
 | `cocache.hits{level=l1}` | counter | L2 misses answered by L1, including negative entries |
 | `cocache.filtered` | counter | Reads the `KeyFilter` answered as "doesn't exist", without touching Redis |
@@ -60,7 +60,7 @@ The L2 hit counter is **off by default**. Counting adds an atomic increment to e
 | `cocache.fill.unversioned.absent` | counter | Loads of a `VersionedCache` whose versioned loader returned a plain `null` while Redis held versioned content for the key. Redis refused the negative entry, the read returned "absent", and the next miss loads again. Express deletions as `Versioned(null, version)` ([versioned loaders](../guide/versioned-cache.md#versioned-loaders)). The first one per cache logs a warning. |
 | `cocache.stale.discards` | counter | L2 fills dropped because an invalidation of the key arrived while the read was in flight, or (versioned caches) because L2 already held a newer version than the fill, for example from a loader that reads a lagging replica. This is the L2 fence working. |
 | `cocache.reclaims` | counter | L1 values this instance couldn't decode (foreign content or codec failure). A separate reclaim script then converts the value into a lease, if it is still unchanged, and the instance reloads. |
-| `cocache.unknown.formats` | counter | L1 values in a newer wire format than this instance knows, or with a must-understand flag it doesn't know: a read with a source loads around it and overwrites nothing, an externally sourced `Cache` read without a loader treats the key as unfilled, and an authoritative read fails (`CacheReadException`). Also unreadable content read without a source (the read throws `CacheReadException`); `SetStore.add` / `remove`, `putIfMatch` / `deleteIfMatch`, `putIfNewer` / `invalidateIfNewer` / `deleteIfNewer` and `evict` calls refused on unreadable content (they throw `CacheWriteException` and also count in `cocache.write.failures`); and `getIfChanged` calls that hit unreadable content. |
+| `cocache.unknown.formats` | counter | L1 values in a newer wire format than this instance knows, or with a must-understand flag it doesn't know: a read with a source loads around it and overwrites nothing, an externally sourced `Cache` read without a loader treats the key as unfilled, and an authoritative read fails (`CacheReadException`). Also unreadable content read without a source (the read throws `CacheReadException`); `SetStore.add` / `remove`, `putIfMatch` / `deleteIfMatch`, `putIfNewer` / `invalidateIfNewer` / `deleteIfNewer` and `evict` calls refused on unreadable content (they throw `CacheWriteException` and also count in `cocache.write.failures`); and `getIfChanged` / `getRemoteWithDigest` calls that hit unreadable content. |
 
 ### Writes, invalidations, channel {#metrics-writes}
 
@@ -194,7 +194,7 @@ management:
 | `DELETE /actuator/cocache/{name}/{key}` | [Deletes one key](#invalidate-key), by type; `?purge=true` purges a versioned key | **every instance** |
 | `POST /actuator/cocache/{name}/{key}` | [Broadcasts an invalidation](#broadcast-key) for one key: every instance drops its L2 copy, Redis is untouched | **every instance** |
 
-`{name}` is the cache name. For an unknown name, `GET`, `DELETE` and `POST` return `404` and change nothing. A successful `DELETE /actuator/cocache/{name}` returns `204`, and a successful per-key `DELETE` or `POST` returns `200` with a report. `DELETE` and `POST` are write operations: `management.endpoint.cocache.access: read-only` leaves only the `GET` requests. An empty `{key}` is rejected with `400`. Spring drops empty path segments and surrounding whitespace, so a key containing `//`, a leading or trailing `/`, or surrounding spaces can't be addressed exactly through the endpoint.
+`{name}` is the cache name. For an unknown name, `GET`, `DELETE` and `POST` return `404` and change nothing. A successful `DELETE /actuator/cocache/{name}` returns `204`, and a successful per-key `DELETE` or `POST` returns `200` with a report. `DELETE` and `POST` are write operations: `management.endpoint.cocache.access: read-only` leaves only the `GET` requests, and per-key `DELETE` / `POST` on a cache declared [`read-only`](../guide/store.md#read-only) on this instance return `400` (run them on a read-write instance instead). An invalid `{key}` (empty, a full storage key starting with `{keyPrefix}{namespace}:`, or containing an unpaired UTF-16 surrogate) is rejected with `400`. Spring drops empty path segments and surrounding whitespace, so a key containing `//`, a leading or trailing `/`, or surrounding spaces can't be addressed exactly through the endpoint.
 
 A cache report:
 
@@ -233,9 +233,23 @@ A cache report:
 }
 ```
 
-`type` is the cache's API type (`Cache`, `VersionedCache`, `Store`, `VersionedStore` or `SetStore`). `keyPrefix` and `namespace` are the cache's keyspace (`CacheAdmin.keyspace`), with [`cocache.key-prefix`](../guide/configuration.md#key-prefix) and `cocache.caches.[name].key-prefix` already applied: its Redis keys are `{keyPrefix}{namespace}:{key}`, where `{key}` is the [encoded key](#encoded-key). Build storage keys and [ACL](./index.md#acl) key patterns from them instead of repeating each cache's prefix. `layered: false` marks a cache created directly with `CacheRuntime.create`: configuration doesn't apply to it, and `ignoredConfiguration` lists the `cocache.caches.[name]` entries that name it ([CoCacheFactory](../guide/caches.md#factory)).
+- **Identity & layout:** `type` is the cache's API type (`Cache`, `VersionedCache`, `Store`, `VersionedStore` or `SetStore`). `keyPrefix` and `namespace` are the cache's keyspace (`CacheAdmin.keyspace`), with [`cocache.key-prefix`](../guide/configuration.md#key-prefix) and `cocache.caches.[name].key-prefix` already applied: Redis keys are `{keyPrefix}{namespace}:{key}`, where `{key}` is the [encoded key](#encoded-key). Build storage keys and [ACL](./index.md#acl) patterns from them instead of duplicating prefixes. `layered: false` marks a cache created directly with `CacheRuntime.create` (no config layers apply), and `ignoredConfiguration` lists any `cocache.caches.[name]` entries naming it ([CoCacheFactory](../guide/caches.md#factory)).
+- **Policy & skipped config:** `policy` lists every applicable field in the order of [policy properties](../guide/configuration.md#policy-properties), with its effective value, `source` ([sources](../guide/configuration.md#policy-report)), and optional `detail` (the pre-override value, customizer class, library lock/constraint, or why the validation chain clamped `refresh-window`). With `spring-tx` on the classpath (and no custom `FillObserver` bean), `policy` ends with `invalidate-fills-on-rollback` and `fill-in-transaction`. `skippedConfiguration` lists skipped global-layer entries with `layer` and `reason` (not applicable, not allowed, or locked). An unlayered cache has both lists empty.
+- **Metrics:** `loads` and `loadNanos` match the `cocache.loads` timer. Most keys under `metrics` match their `cocache.*` meter names directly; the renamed ones are:
 
-`policy` lists every field that applies to the cache, in the order of the [policy properties](../guide/configuration.md#policy-properties), with its effective value and the layer it came from (`source`; [sources](../guide/configuration.md#policy-report)). `detail`, when present, says more: the value before `cocache.overrides` tightened it, the customizer's class, the library whose constraint changed it, or why the validation chain turned the refresh window off. With `spring-tx` on the classpath (and the application declares no `FillObserver` bean), `policy` ends with `invalidate-fills-on-rollback` and `fill-in-transaction`. `skippedConfiguration` lists the global-layer entries skipped for this cache, with the `layer` and the `reason`: not applicable to its type, not allowed in that layer, or locked by a library. An unlayered cache has both lists empty. The `metrics` keys map to the meters in order: `localHits` is `cocache.hits{level=l2}` (present only when the L2 hit counter is on), `remoteHits` is `cocache.hits{level=l1}`, `loadRejected` is `cocache.load.rejections`, `fillRejected` is `cocache.fill.rejections`, `staleFillsDiscarded` is `cocache.stale.discards`, `refreshRejected` is `cocache.refresh.rejections`, `loadTimeouts` is `cocache.load.timeouts`, `staleVersions` is `cocache.versioned.stale`, `typeMismatches` is `cocache.type.mismatch`, `readsUnknown` is `cocache.reads.unknown`, `unversionedAbsentRefusals` is `cocache.fill.unversioned.absent`, `fillsGated` is `cocache.fills.gated`, `ttlClamped` is `cocache.ttl.clamped`, and the rest match their meter names. `loads` and `loadNanos` are the `cocache.loads` timer.
+| Endpoint `metrics` key | Micrometer meter |
+|------------------------|------------------|
+| `localHits` (only when `cocache.metrics.local-hits=true`) | `cocache.hits{level=l2}` |
+| `remoteHits` | `cocache.hits{level=l1}` |
+| `loadRejected`, `fillRejected`, `refreshRejected` | `cocache.load.rejections`, `cocache.fill.rejections`, `cocache.refresh.rejections` |
+| `staleFillsDiscarded` | `cocache.stale.discards` |
+| `loadTimeouts` | `cocache.load.timeouts` |
+| `staleVersions` | `cocache.versioned.stale` |
+| `typeMismatches` | `cocache.type.mismatch` |
+| `readsUnknown` | `cocache.reads.unknown` |
+| `unversionedAbsentRefusals` | `cocache.fill.unversioned.absent` |
+| `fillsGated` | `cocache.fills.gated` |
+| `ttlClamped` | `cocache.ttl.clamped` |
 
 ### Encoded keys {#encoded-key}
 

@@ -123,6 +123,7 @@ class UserCacheTest {
 | `failReads` | 只有读取：单 key、批量与条件读取。写入照常，测试可以检查读取如何降级（`read-failure`、`unknownRead`），而写入方继续工作 |
 | `failWrites` | Redis 写入：`put`、`putAll`、`invalidate`、集合成员写入、条件写入与按版本的写入。结果未知，与超时之后一样，所以 `Cache.put` 被补偿而不抛出 |
 | `rejectWrites` | 同样的写入，在到达被包装的后端之前以 `L1RejectedException` 拒绝：确定没有执行，所以 `CacheWriteException.outcomeUnknown` 为 `false` |
+| `deferPuts` | 让单 key `put` 以结果未知的故障失败并暂不执行，直到 `applyDeferredPuts()` 稍后执行，模拟报错之后才落地并广播的迟到写入 |
 | `failFill` | 把加载结果写入 Redis |
 | `failRelease` | 释放 lease |
 
@@ -149,7 +150,7 @@ hooked.rejectWrites = false
 // 第一次重试大约在 100 毫秒真实时间之后：轮询直到计数降为 0
 ```
 
-它的钩子（`afterRead`、`afterPut`、`beforeInvalidate` 等）收到的是完整的存储 key `{keyPrefix}{namespace}:{encodedKey}`（`Keyspace.storageKey`），不是编码后的 key。
+它的钩子（`afterRead`、`afterPut`、`beforeInvalidate` 等）收到的是完整的存储 key `{keyPrefix}{namespace}:{encodedKey}`（`Keyspace.storageKey`），不是编码后的 key。想不依赖 Redis 测试外来内容或旧格式载荷（回收与 `ForeignFormatException`）时，用 `InMemoryBackend.writeForeign(keyspace, storageKey, envelope, format, ttl)` 直接写入测试 key。
 
 `HookedBackend` 转交 `CoherenceBackend.unwrap`，需要具体后端的代码因此看得穿它：运行时找得到内存后端的时钟；包在 `RedisBackend` 外面时，[驱逐检查](./configuration.md#eviction-check)、关闭超时、Redis 的健康详情与 `cocache.redis.releases.abandoned` 指标都与没有包装时一样。
 

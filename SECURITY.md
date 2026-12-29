@@ -4,10 +4,9 @@
 
 | Version | Supported |
 |---------|-----------|
-| 6.x     | ✅ |
-| 5.x     | Critical security fixes only (best effort), on the `5.x` branch |
-| 4.x     | Critical security fixes only (best effort), on the `4.x` branch |
-| < 4.0   | ❌ |
+| 8.x     | ✅ Active development (`main` branch) |
+| 6.x     | Maintenance fixes only, on the `6.x` branch |
+| < 6.0   | ❌ (5.x and earlier are no longer maintained; 7.x was skipped) |
 
 ## Reporting a Vulnerability
 

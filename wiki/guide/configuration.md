@@ -156,6 +156,7 @@ cocache.redis.command-timeout: "1500" needs a unit, e.g. 1500ms, 5m, PT2M.
 | `unlimited` | `load-max-concurrent` | No limit. `0` fails. |
 
 - Apart from `refresh-window: 0s`, only `ttl-jitter`, `lease-wait` and `load-acquire-timeout` may be `0s`; every other duration must be positive. None may be negative, and none may exceed 100 years. The 100-year limit is checked when a cache is created, so it fails only the caches the value reaches.
+- Positive sub-millisecond durations (for example `500us`) are clamped up to `1ms` at millisecond-granularity boundaries (TTLs, `local-max-age`, `degraded-local-max-age`, `refresh-window`, retry backoff scheduling, Redis `heartbeat`, `store-eviction-check-interval`) instead of truncating to `0`. `0s` keeps its exact meaning.
 - `load-max-concurrent` and `local-maximum-size` must be positive integers.
 - Values are parsed when the properties bind, so a malformed one fails startup even if no cache uses it.
 - **Annotations stay in seconds**: `@CoCache(ttl = 600)` is 10 minutes. The attributes are numbers checked by the compiler, and `UNSET` and `FOREVER` are their sentinels.
@@ -174,8 +175,8 @@ cocache:
       read-timeout: 200ms
 ```
 
-- Cache names match case-insensitively, so the environment-variable form works: `COCACHE_CACHES_USERCACHE_TTL=10m`.
-- Quote and bracket names in YAML (`"[UserCache]"`) to keep them exactly as written.
+- Cache names match case-insensitively, so the environment-variable form works: `COCACHE_CACHES_USERCACHE_TTL=10m`. Two keys in `cocache.caches` that differ only in case (such as `UserCache` in YAML and `usercache` from an environment variable) fail startup at bind time; use one spelling per cache.
+- Quote and bracket names in YAML (`"[UserCache]"`) to keep them exactly as written. A dotted name without brackets (such as `cocache.caches.wow.shop.order.ttl`) is caught as an unknown key with a suggestion for `cocache.caches.[wow.shop.order].ttl`.
 - An entry is the last layer: it sets a field whatever the declaration, customizers and overrides said, except a [locked](#locks) one.
 - A name that matches no cache, or a key that doesn't [apply](#applicability) to the cache, fails startup by default ([validation](#validation)).
 
@@ -323,7 +324,13 @@ A `Store`, `VersionedStore` or `SetStore` keeps its only copy in Redis, and an e
 
 A `VersionedStore` tombstone always expires, but evicting one only lets a late older version in early, so tombstones don't count.
 
-An entry can expire even when its cache's `ttl` is `forever`: a write that gives its own `ttl` (`put(key, value, ttl)`, `putAll(entries, ttl)`, `putIfMatch(…, ttl)`, `putIfNewer(…, ttl)`, `SetStore.put(key, set, ttl)`) or a spec's `ttlOf` stores a key with an expiry, such as a revocation list's entries. The configuration doesn't show these, so each instance learns of them as it goes: from the first time it writes such an entry, or reads one back from Redis with an expiry (whichever instance wrote it), that cache counts as having a finite `ttl` there. The health detail counts it at once, without reading Redis again, and a new risk logs a warning. Startup can't see these entries, so `fail` can't stop startup for them, and an instance that never writes or reads one (or reads only through `getIfChanged` or `getRemoteWithDigest`, which return no expiry) keeps reporting safe. An authoritative cache that writes its own ttl belongs on `noeviction`. Only a runtime on the Redis backend is checked, including one you declare yourself and a Redis backend wrapped in another, such as `HookedBackend`. See [maxmemory-policy](../operations/index.md#maxmemory-policy).
+An entry can expire even when its cache's `ttl` is `forever`:
+
+- **How it happens:** a per-call `ttl` (`put(key, value, ttl)`, `putAll(entries, ttl)`, `putIfMatch(…, ttl)`, `putIfNewer(…, ttl)`, `SetStore.put(key, set, ttl)`) or a spec's `ttlOf` writes an expiring key, such as a revocation list entry.
+- **Runtime observation (`observedEntryTtl`):** configuration doesn't show per-entry lifetimes, so each instance learns as it goes. From the first time it writes an expiring entry, or reads one back from Redis with an expiry (whichever instance wrote it), that cache counts as having a finite `ttl` on that instance. The health detail reflects it at once without calling Redis, and a new risk logs a warning.
+- **Limits:** startup can't see these entries, so `fail` can't stop startup for them; an instance that never writes or reads one (or reads only through `getIfChanged` or `getRemoteWithDigest`, which return no expiry) keeps reporting safe. An authoritative cache that writes expiring entries belongs on `noeviction`.
+
+Only a runtime on the Redis backend is checked, including one you declare yourself and a Redis backend wrapped in another, such as `HookedBackend`. See [maxmemory-policy](../operations/index.md#maxmemory-policy).
 
 The check doesn't stop at startup:
 
@@ -367,7 +374,7 @@ Every layered cache reports where each of its fields came from:
 | `LOCKED` | Locked by a library (`locked by …`), or changed by its constraint (`constrained by …`) |
 | `UNLOCKED` | Set by `cocache.caches.[name]` over a lock, listed in `unlock` |
 
-Sentinels read `forever`, `off` and `unlimited`, modes are lowercase, and durations use ISO-8601 (`PT10M`). An unset `read-timeout` reads `command-timeout`. With `spring-tx` on the classpath, and unless the application declares a `FillObserver` bean of its own, a `Cache` or `VersionedCache` also lists `invalidate-fills-on-rollback` and `fill-in-transaction` after its policy fields. They aren't policy fields and have no declaration layer, but the global and per-cache layers merge them the same way. An application `FillObserver` bean replaces the starter's, and then neither key has any effect. An unlayered cache has an empty `policy` and uses the type defaults of both transaction modes.
+Sentinels read `forever`, `off` and `unlimited`, modes are lowercase, and durations use ISO-8601 (`PT10M`). An unset `read-timeout` reads `command-timeout`. With `spring-tx` on the classpath, and unless the application declares a `FillObserver` bean of its own, a `Cache` or `VersionedCache` also lists `invalidate-fills-on-rollback` and `fill-in-transaction` after its policy fields. They aren't policy fields and have no declaration layer, but the global and per-cache layers merge them the same way. Without `spring-tx`, or when an application `FillObserver` bean replaces the starter's, global layers skip both keys (listed in `skippedConfiguration` as `requires spring-tx and the starter's transactional FillObserver`), and setting either under `cocache.caches.[name]` follows `caches-validation` (fails startup by default). An unlayered cache has an empty `policy` and uses the type defaults of both transaction modes.
 
 ## Startup validation {#validation}
 
@@ -399,10 +406,10 @@ The check reads every contributor when it runs, a lazily initialized one include
 
 **Locks.** A `cocache.caches.[name]` entry that sets a [locked](#locks) field without listing it in `unlock` fails startup, whatever `caches-validation` says. So does a customizer that changes a locked field or layout, or any data source.
 
-**Policies.** After every layer, every policy must hold together: `refresh-window` must be less than `ttl − ttl-jitter` (the effective jitter) and less than `local-max-age`, or a fresh copy would start inside the window. The validation chain decides who is at fault:
+**Policies.** After every layer, every policy must hold together: `refresh-window` must be less than `ttl − ttl-jitter` (the effective jitter) and less than `local-max-age`, or a fresh copy would start inside the window. The validation chain checks each violated inequality separately — `{refresh-window, local-max-age}` and `{refresh-window, ttl, ttl-jitter}` — to decide who is at fault:
 
-- When a global layer (`cocache.defaults` or `cocache.overrides`) set one of the fields involved (`refresh-window`, `local-max-age`, `ttl`, `ttl-jitter`) and `cocache.caches.[name]` set none of them, the window is turned **off** for that cache. The start log warns, and the endpoint reports `refresh-window` as `CLAMPED`. An operator who shortens `local-max-age` everywhere doesn't stop the application. The exception is a window that a library [pinned, locked or constrained](#locks) (source `LOCKED`): turning it off would override the library, so creating the cache fails with an `IllegalArgumentException` that names the window and how it's held, and says to change this cache's `cocache.caches.[name]` or the library's lock. A library lock on another field involved, such as `local-max-age`, doesn't count: a window that comes from a global layer is still turned off.
-- Otherwise startup fails: when only the declaration caused the conflict, or when `cocache.caches.[name]` set one of the fields involved. For example, `cocache.defaults.cache.ttl: 10m` with `cocache.caches.[UserCache].refresh-window: 20m` fails: the per-cache entry asked for that window.
+- When **every** violated inequality includes a field set by a global layer (`cocache.defaults` or `cocache.overrides`) and none set by `cocache.caches.[name]` (or `unlock`), the window is turned **off** for that cache. The start log warns, and the endpoint reports `refresh-window` as `CLAMPED`. An operator who shortens `local-max-age` everywhere doesn't stop the application, even for a cache that sets `cocache.caches.[name].ttl`. Conversely, an unrelated global default on `ttl` doesn't mask a `local-max-age` conflict caused by a declaration or customizer. The exception is a window that a library [pinned, locked or constrained](#locks) (source `LOCKED`): turning it off would override the library, so creating the cache fails with an `IllegalArgumentException` that names the window and how it's held, and says to change this cache's `cocache.caches.[name]` or the library's lock. A library lock on another field involved, such as `local-max-age`, doesn't count: a window that comes from a global layer is still turned off.
+- Otherwise startup fails: when only the declaration or a customizer caused a violated inequality, or when `cocache.caches.[name]` set one of the fields in a violated inequality. For example, `cocache.defaults.cache.ttl: 10m` with `cocache.caches.[UserCache].refresh-window: 20m` fails: the per-cache entry asked for that window.
 
 The chain looks only at the result of every layer, so a `cocache.caches.[name]` entry that removes the conflict lets the cache start with its window, even one a library locked: a longer `local-max-age`, or `unlock: [refresh-window]` with `refresh-window: "off"` for a window that is locked, not pinned.
 

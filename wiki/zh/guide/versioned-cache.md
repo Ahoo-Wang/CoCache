@@ -74,9 +74,9 @@ views.invalidateIfNewer(id, deletedAtVersion)     // 删除：挡住旧版本的
 views.getVersioned(id)                            // Versioned(view, version)，或 null
 ```
 
-- `putIfNewer` 在一个脚本中只写入大于 Redis 中版本的版本，返回 `Written`。相等或更旧的版本返回 `Stale(current)`，什么也不改。
+- `putIfNewer` 在一个脚本中只写入大于 Redis 中版本的版本，返回 `Written`。相等或更旧的版本返回 `Stale(current)`，什么也不改。版本是有符号 64 位整数，不能为 `Versioned.NO_VERSION`（`Long.MIN_VALUE`），它表示没有版本的内容、排在任何版本之前。
 - `invalidateIfNewer` 写入墓碑。读取把这个 key 看作不存在，不调用 loader；版本相同或更旧的 `putIfNewer` 返回 `Stale`。更新的版本可以让 key 重新出现。
-- `getVersioned` 与 `get` 一样读穿透，同时返回版本：遇到墓碑或不存在的 key 时为 `null`。
+- `getVersioned` 与 `get` 一样读穿透，同时返回版本：遇到墓碑或不存在的 key 时为 `null`（数据源返回不带版本的值时，版本为 `Versioned.NO_VERSION`）。
 - 两种写入都可以带寿命：`putIfNewer(key, value, version, ttl)` 与 `invalidateIfNewer(key, version, ttl)`。`ttl` 为 `null` 表示策略的寿命，与不带 `ttl` 时相同（`ttlOf` 优先；墓碑为 `tombstone-ttl`），寿命可选（`ttl: Duration?`）的写入方因此直接传入，不必分支。
 - 叫 `invalidate` 还是 `delete` 取决于类型的角色：派生副本可以从数据源重建，所以移除它是失效；权威副本不能，所以移除它是删除（`VersionedStore.deleteIfNewer`）。
 
@@ -91,7 +91,7 @@ views.getVersioned(id)                            // Versioned(view, version)，
 
 ## 提前刷新 {#refresh-ahead}
 
-设置了 `refresh-window` 时，`VersionedCache` 像 `Cache` 一样提前刷新；声明没有写出它时，来自 `cocache.defaults.cache.refresh-window` 的窗口同样生效。刷新只写回不低于 Redis 中版本的值，实例的本地副本也从不退回更旧的版本：数据源返回更旧的版本时（写入方推得比数据源快），实例保留自己的副本，退避后再试。即使加载很慢，保留的副本也随 Redis 中的值到期。写入方反正会推送每个版本时，在 `policy { … }` 中设置 `refreshWindow = off()`，或用 `cocache.caches.[name].refresh-window: off` 关闭提前刷新。
+设置了 `refresh-window` 时，`VersionedCache` 像 `Cache` 一样提前刷新；声明没有写出它时，来自 `cocache.defaults.cache.refresh-window` 的窗口同样生效。墓碑（`Versioned(null, version)`）从不触发提前刷新。刷新只写回不低于 Redis 中版本的值，实例的本地副本也从不退回更旧的版本：数据源返回更旧的版本时（写入方推得比数据源快），实例保留自己的副本，退避后再试。即使加载很慢，保留的副本也随 Redis 中的值到期。写入方反正会推送每个版本时，在 `policy { … }` 中设置 `refreshWindow = off()`，或用 `cocache.caches.[name].refresh-window: off` 关闭提前刷新。
 
 ## 默认值与配置 {#defaults}
 

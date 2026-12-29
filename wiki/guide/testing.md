@@ -123,6 +123,7 @@ class UserCacheTest {
 | `failReads` | Reads only: single-key, batch and conditional reads. Writes keep working, so a test can check how reads degrade (`read-failure`, `unknownRead`) while writers carry on |
 | `failWrites` | Redis writes: `put`, `putAll`, `invalidate`, set member writes, conditional and versioned writes. The outcome is unknown, as after a timeout, so a `Cache.put` is compensated instead of throwing |
 | `rejectWrites` | The same writes, rejected with `L1RejectedException` before they reach the wrapped backend: the write is known not to have happened, so `CacheWriteException.outcomeUnknown` is `false` |
+| `deferPuts` | Fails single-key `put` with an unknown outcome and holds it until `applyDeferredPuts()` applies it later, simulating a delayed write that lands and broadcasts after its error |
 | `failFill` | Writing loaded values to Redis |
 | `failRelease` | Releasing a lease |
 
@@ -149,7 +150,7 @@ hooked.rejectWrites = false
 // the first retry runs after about 100 ms of real time: poll until the count drops to 0
 ```
 
-Its hooks (`afterRead`, `afterPut`, `beforeInvalidate`, …) receive full storage keys, `{keyPrefix}{namespace}:{encodedKey}` (`Keyspace.storageKey`), not encoded keys.
+Its hooks (`afterRead`, `afterPut`, `beforeInvalidate`, …) receive full storage keys, `{keyPrefix}{namespace}:{encodedKey}` (`Keyspace.storageKey`), not encoded keys. To test foreign or older-format payloads (reclaim vs `ForeignFormatException`) without Redis, seed a key directly on `InMemoryBackend` with `writeForeign(keyspace, storageKey, envelope, format, ttl)`.
 
 `HookedBackend` forwards `CoherenceBackend.unwrap`, so whatever looks for a concrete backend sees through it: the runtime finds the in-memory backend's clock, and around a `RedisBackend` the [eviction check](./configuration.md#eviction-check), the close timeout, the Redis health details and the `cocache.redis.releases.abandoned` meter work as they do without the wrapper.
 

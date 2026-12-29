@@ -59,7 +59,7 @@ Both set, an expression on a non-`String` key, an expression without `#{...}`, o
 | `invalidate(key)` (`JoinCache` only) | First cache only |
 | `invalidate(firstKey, joinKey)` (`JoinCache` only) | Both caches; if one throws the other still runs and the errors are combined |
 
-The two reads are not a snapshot: a pair may combine values from different moments. Each component cache's guarantees apply unchanged, and its exceptions pass through: a side without a source (a `Store`, say) throws `CacheReadException` while Redis is down.
+The two reads are not a snapshot: a pair may combine values from different moments. Each component cache's guarantees apply unchanged, and its exceptions pass through: a side without a source (a `Store`, say) throws `CacheReadException` while Redis is down. `JoinView` and `JoinCache` expose only synchronous methods; in reactive/WebFlux handlers, offload calls with `withContext(Dispatchers.IO)` so event-loop threads never block.
 
 ## Invalidation
 
