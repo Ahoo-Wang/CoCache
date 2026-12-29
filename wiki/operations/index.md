@@ -31,7 +31,7 @@ CoCache builds its own Lettuce client from `spring.data.redis.*`. It doesn't sha
 
 | Item | Requirement |
 |------|-------------|
-| Version | **Redis 7.0 or later.** `sharded` mode uses `SPUBLISH`, and the [ACL](#acl) below is written for Redis 7, which checks the commands and keys a script uses against the caller's permissions. Valkey 7.2+ implements the same commands. CI runs the Redis backend and starter tests on standalone Valkey 8. |
+| Version | **Redis 7.0 or later.** `sharded` mode uses `SPUBLISH`, and the [ACL](#acl) below is written for Redis 7, which checks the commands and keys a script uses against the caller's permissions. Valkey 7.2+ implements the same commands. CI runs the Redis backend and starter tests on standalone Valkey 9. |
 | Client | Lettuce, which the starter brings. Jedis is not supported, and adding Lettuce doesn't affect a Jedis-based application client. |
 | Scripting | `EVAL` / `EVALSHA` must be allowed. The scripts carry no shebang flags. A [read-only](#read-only) store sends its reads as `EVALSHA_RO` / `EVAL_RO` instead (Redis 7.0+, Valkey 7.2+). |
 | Pub/Sub | `SUBSCRIBE` / `PUBLISH`, or `SSUBSCRIBE` / `SPUBLISH` in `sharded` mode |
@@ -174,15 +174,15 @@ CoCache needs these permissions on its Redis user:
 | Keys | Read and write on your key prefixes (`~cocache:*` by default). In `pubsub` mode also the probe key `cocache:!probe:{a}`, which `~cocache:*` already covers. |
 | Channels | `&{keyPrefix}inv:*` for each prefix (`&cocache:inv:*` by default). In `pubsub` mode also `&cocache:!probe:*`, or the backend falls back to non-atomic broadcast. |
 | Commands, direct | `EVALSHA`, `EVAL` (fallback after `NOSCRIPT`), `PING` (heartbeat), `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, or in `sharded` mode `SPUBLISH`, `SSUBSCRIBE`, `SUNSUBSCRIBE`, plus the connection commands (`HELLO`, `AUTH`, `CLIENT`, `SELECT`). `INFO` for the [startup eviction check](#maxmemory-policy) when you use a `Store`, `VersionedStore` or `SetStore`. |
-| Commands, inside scripts | Redis 7 checks these against the caller's ACL too: `PUBLISH` (in `pubsub` mode), `GET`, `GETRANGE`, `STRLEN`, `SET`, `DEL`, `PTTL`, `TYPE`, `HGETALL`, `HKEYS`, `HMGET`, `HSET`, `HDEL`, `HLEN`, `PEXPIRE`, `PERSIST`, `SETRANGE`, `TIME` |
+| Commands, inside scripts | Redis 7 checks these against the caller's ACL too: `PUBLISH` (in `pubsub` mode), `GET`, `GETRANGE`, `STRLEN`, `SET`, `DEL`, `PTTL`, `TYPE`, `HKEYS`, `HMGET`, `HSET`, `HDEL`, `HLEN`, `PEXPIRE`, `PERSIST`, `SETRANGE`, `TIME` |
 
 A starting point, checked against Redis 7.4 by running every CoCache script as this user:
 
 ```
-ACL SETUSER cocache on >change-me ~cocache:* &cocache:inv:* &cocache:!probe:* +@connection +evalsha +eval +publish +subscribe +unsubscribe +spublish +ssubscribe +sunsubscribe +info +get +getrange +strlen +set +del +pttl +type +hgetall +hkeys +hmget +hset +hdel +hlen +pexpire +persist +setrange +time
+ACL SETUSER cocache on >change-me ~cocache:* &cocache:inv:* &cocache:!probe:* +@connection +evalsha +eval +publish +subscribe +unsubscribe +spublish +ssubscribe +sunsubscribe +info +get +getrange +strlen +set +del +pttl +type +hkeys +hmget +hset +hdel +hlen +pexpire +persist +setrange +time
 ```
 
-The scripts read a set's format fields with `HMGET`, read only the start of the header with `GETRANGE` when they write back or release a token, read only the header with `GETRANGE` and `STRLEN` for conditional reads and writes, and use `HGETALL` for conditional reclaim. A user that lacks a command the scripts call fails reads, fills and conditional calls with an ACL error, worded differently across Redis versions.
+The scripts read a set's format fields with `HMGET`, read only the start of the header with `GETRANGE` when they write back or release a token, read only the header with `GETRANGE` and `STRLEN` for conditional and versioned reads and writes, and use `HKEYS` for set reads and conditional reclaim (`HGETALL` is no longer used). A user that lacks a command the scripts call fails reads, fills and conditional calls with an ACL error, worded differently across Redis versions.
 
 Creating a cache publishes one empty frame to the cache's channel, the way its writes will. If the ACL denies that channel, creation fails with an `IllegalStateException` that names the pattern to allow, for example `[&cocache:inv:*]`. Otherwise every later write would change Redis and then fail at its broadcast, and other instances would stay stale until `local-max-age`.
 

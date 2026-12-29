@@ -117,7 +117,7 @@ interface UserCache : Cache<String, User>          // filled by @Cacheable(sync 
 ```
 
 - **A miss is "unfilled".** When Redis doesn't have the key, a read without a loader returns `null` (`Lookup.Absent`). That answer goes into L2, fenced like any fill and capped at `absent-ttl` and `local-max-age`, but a call that brings its own loader doesn't accept it: `get(key) { … }` loads anyway. Nothing is written to Redis.
-- **A Redis read failure has no answer** for a read without a loader: [`Lookup.Unknown`](./caches.md#unknown), so `get` throws `CacheReadException`. Declare `unknownRead = UnknownReadMode.ABSENT` (`@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)`) when "absent" is a safe answer. A read with a per-call loader follows `read-failure` and, by default, loads from that loader.
+- **A Redis read failure has no answer** for a read without a loader: [`Lookup.Unknown`](./caches.md#unknown), so `get` throws `CacheReadException`. Declare `unknownRead = UnknownReadMode.ABSENT` (`@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)`) when "absent" is a safe answer. A read with a per-call loader follows `read-failure` and, by default, loads from that loader. When a sourceless read coalesces with a concurrent caller's per-call load that fails, is rejected, or times out, it asks Redis itself instead of inheriting that loader's exception.
 - **Unreadable content** makes a read without a loader throw `CacheReadException`; a read with a loader reclaims it and reloads. Content written by a newer CoCache reads as unfilled.
 
 Use an externally sourced `Cache` only for data that *can* be rebuilt, by its callers. Data whose only copy is Redis belongs in a [`Store`](./store.md): declared as a `Cache`, it would expire after an hour, and a retried `invalidate` could delete a value written in the meantime.
@@ -144,7 +144,7 @@ users.invalidate(id)           // every instance drops the key; the next read lo
 ```
 
 - `invalidate` and `invalidateAll` delete the key in Redis, destroy any load lease, and broadcast, so a load that started before the change can't write its old result back. Inside a Spring transaction, use [`TransactionalInvalidator`](./freshness.md#transactions) to run it after the commit.
-- `put(key, value)` and `putAll(entries)` overwrite Redis and broadcast the same invalidation, but don't fill this instance's L2. `put(key, value, ttl)` sets an explicit lifetime. Prefer `invalidate`: it can never cache a value that differs from the source ([`invalidate` or `put`?](./freshness.md#invalidate-vs-put)).
+- `put(key, value)` and `putAll(entries)` overwrite Redis and broadcast the same invalidation, but don't fill this instance's L2. `put(key, value, ttl)` and `putAll(entries, ttl)` set an explicit lifetime (not jittered; bounded to `[1 ms, 100 years]` and capped by `cocache.overrides.cache.ttl`). Prefer `invalidate`: it can never cache a value that differs from the source ([`invalidate` or `put`?](./freshness.md#invalidate-vs-put)).
 - After either call returns, the next read on the same instance sees the change. Other instances see it once the invalidation message arrives.
 
 ## When Redis fails {#failures}

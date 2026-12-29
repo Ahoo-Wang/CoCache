@@ -52,7 +52,7 @@ VersionedStoreSpec<String, Status> deviceStatusSpec(ObjectMapper mapper) {
 
 :::
 
-`VersionedStore` 没有数据源：它的接口上写 `@CoCache(loader)` 或 `source = EXTERNAL` 让启动失败。创建它需要支持按版本写入的后端；Redis 与内存后端都支持。
+`VersionedStore` 没有数据源：它的接口上写 `@CoCache(loader)` 或 `source = EXTERNAL` 让启动失败。对 `VersionedStore` 接口，存在匹配的 `CacheLoader<K, Versioned<V>>` 或 `AsyncCacheLoader<K, Versioned<V>>` bean 时，启动时记录告警：带版本的数据源能重建的数据属于 [`VersionedCache`](./versioned-cache.md)。创建它需要支持按版本写入的后端；Redis 与内存后端都支持。
 
 只读取它的实例可以把它声明为只读（`@CoCache(readOnly = true)`、spec 中的 `readOnly = true`，或 `cocache.caches.[name].read-only: true`）：读取与失效照旧，`putIfNewer`、`deleteIfNewer` 与 `purge` 在改变任何东西之前抛出 `UnsupportedOperationException`，实例的 Redis 用户只需要对它的 key 有读权限。见[只读实例](./store.md#read-only)。
 
@@ -68,7 +68,7 @@ statuses.deleteIfNewer(deviceId, event.sequence) // 挡住旧版本的墓碑
 statuses.getVersioned(deviceId)                  // Versioned(status, version)，或 null
 ```
 
-- `putIfNewer` 在一个脚本中只写入大于 Redis 中版本的版本，返回 `Written`。相等的版本（重复）或更旧的版本（迟到）返回 `Stale(current)`，什么也不改。
+- `putIfNewer` 在一个脚本中只写入大于 Redis 中版本的版本，返回 `Written`。相等的版本（重复）或更旧的版本（迟到）返回 `Stale(current)`，什么也不改。版本是有符号 64 位整数，不能为 `Versioned.NO_VERSION`（`Long.MIN_VALUE`）。
 - `deleteIfNewer` 写入**墓碑**：读取把这个 key 看作不存在，版本相同或更旧的 `putIfNewer` 返回 `Stale`。更新的版本可以让 key 重新出现。
 - 每次写入都在值的头部带写入标识，与 `Store` 相同。
 - 两种写入都可以带寿命：`putIfNewer(key, value, version, ttl)` 与 `deleteIfNewer(key, version, ttl)`。`ttl` 为 `null` 表示策略的寿命，与不带 `ttl` 时相同（`ttlOf` 优先；墓碑为 `tombstone-ttl`），寿命可选（`ttl: Duration?`）的写入方因此直接传入，不必分支。
@@ -84,7 +84,7 @@ statuses.getVersioned(deviceId)                  // Versioned(status, version)�
 
 ## 读取 {#reading}
 
-`VersionedStore` 的读取同 [`Store`](./store.md#reading)：不申请加载 lease，Redis 中没有的 key（或墓碑）是不存在，Redis 故障是 [`Unknown`](./caches.md#unknown)，`unknownRead = ABSENT` 把它变成 `null`。`getVersioned` 返回值及其版本，或 `null`。
+`VersionedStore` 的读取同 [`Store`](./store.md#reading)：不申请加载 lease，Redis 中没有的 key（或墓碑）是不存在，Redis 故障是 [`Unknown`](./caches.md#unknown)，`unknownRead = ABSENT` 对 `get`、`getAll`、`lookup` 与 `lookupAll` 把它变成 `null`（`Absent`）。`getVersioned` 返回值及其版本（不存在或墓碑时为 `null`），并且**在 Redis 读失败时总是抛出 `CacheReadException`**，与 `unknownRead` 无关。
 
 `lookupRemote(key)` 向 Redis 要它此刻的答案，同 [`Store`](./store.md#reading)：读一次，不经 L2、不申请 lease、不合并，Redis 故障时抛出 `CacheReadException`，与 `unknownRead` 无关。它返回 `Present` 或 `Absent`，墓碑是 `Absent`。它不返回版本：版本由 `getVersioned` 返回，它与 `get` 一样经 L2 读取。
 

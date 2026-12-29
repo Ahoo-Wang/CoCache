@@ -37,15 +37,18 @@ Spring wiring code. It is the normative design and lists the invariants that eve
 
 | Gate | Tooling | Where |
 |------|---------|-------|
-| Coding conventions and static analysis | Detekt + detekt-formatting (`config/detekt/detekt.yml`). Findings are uploaded to GitHub code scanning | CI · Static Analysis |
+| Coding conventions and static analysis | Detekt + detekt-formatting (`config/detekt/detekt.yml`; `autoCorrect = false` on CI, `true` locally). Findings are uploaded to GitHub code scanning | CI · Static Analysis |
 | License headers | `checkLicenseHeader` (Apache-2.0 header in every source file and build script) | CI · Static Analysis, `check` |
 | Unit tests | JUnit 6, MockK, fluent-assert, shared TCK specs in `cocache-test` (`BackendProtocolSpec`, `EngineSpec`, `SetEngineSpec`, `MultiNodeSpec`, `FaultSpec`, `VersionedSpec`), each declaring `expectedCapabilities`; the async and suspending variants rerun them through `CacheAccess` | CI · Test & Coverage |
-| Integration tests | Real Redis service container (`cocache-redis`, `cocache-spring-boot-starter`) | CI · Test & Coverage |
+| Integration tests | Real Redis service container (`redis:8-alpine`; `cocache-redis`, `cocache-spring-boot-starter`) | CI · Test & Coverage |
 | Runtime compatibility | Artifacts compile for JDK 21; the full suite also runs on JDK 25 (`-PtestJavaVersion=25`) | CI · Test (JDK 25) |
-| Spring Boot baseline | Artifacts compile against the Spring Boot version in `gradle/libs.versions.toml`; the `cocache-redis`, starter, and example tests also run with the test runtime classpath forced to the latest Spring Boot 4.0.x dependencies (Lettuce 6.8, Spring Data Redis 4.0; `-PtestSpringBootVersion=4.0.8`) | CI · Test (Spring Boot 4.0) |
-| Redis Cluster | The `cocache-redis` and starter tests also run on a 3-master Redis Cluster (`.github/scripts/start-redis-cluster.sh`) | CI · Test (Redis Cluster) |
+| Spring Boot baseline | Artifacts compile against Spring Boot 4.2.0 (`gradle/libs.versions.toml`) with the `kotlinx-coroutines` 1.10.2 floor; the `cocache-core`, `cocache-redis`, starter, and example tests also run with the test runtime classpath forced to Spring Boot 4.0.x dependencies (Lettuce 6.8, Spring Data Redis 4.0; `-PtestSpringBootVersion=4.0.10`) | CI · Test (Spring Boot 4.0) |
+| Redis Cluster | The `cocache-redis` and starter tests also run on a 3-master, 3-replica Redis Cluster (`.github/scripts/start-redis-cluster.sh`) | CI · Test (Redis Cluster) |
+| Valkey | The `cocache-redis` and starter tests also run on standalone Valkey (`valkey/valkey:9-alpine`) | CI · Test (Valkey) |
 | Coverage | JaCoCo aggregate gate (lines ≥ 95%, branches ≥ 90%; TCK specs excluded) and Codecov status (project ≥ 95%, patch ≥ 85%) | CI · Test & Coverage |
+| Single-node model check (non-blocking) | Lincheck model checks of the flight layer, L2, and stamps (`./gradlew :cocache-core:lincheck`). Not a required check, but a failure must be explained | CI · Lincheck |
 | Protocol model (non-blocking) | TLA+ model of the coherence protocol, checked with TLC (`scripts/tlc.sh`; see [`docs/spec/README.md`](docs/spec/README.md)). Not a required check, but a failure must be explained | CI · TLC |
+| Agent skills & wiki | `skills/` structure and eval suite (`python3 -S scripts/validate_cocache_skills.py`, `python3 -S -m unittest scripts.test_validate_cocache_skills`); VitePress dead-link & Mermaid checks in `wiki/` | Skills / Wiki workflows |
 | Performance (on demand) | JMH `CoCacheBenchmark` compared against the base with `scripts/jmh-compare.sh -b <benchmarks> -t 1,8` (one benchmark at a time, at least five alternating rounds, same-round ratios, load gate; see `docs/architecture.md` §14); paste its table into the PR | Run locally when touching the hit path |
 
 Integration tests need Redis at `localhost:6379`:
@@ -76,7 +79,7 @@ See [`wiki/AGENTS.md`](wiki/AGENTS.md) for the wiki conventions. `pnpm build` in
   in a MAJOR version.
 - `version` in `gradle.properties` is the latest released version. The release PR changes it (see below).
 - Pre-releases (`X.Y.Z-alpha.N`, `-beta.N`, `-rc.N`) carry no compatibility promise. Anything the promise below covers, the wire format included, may change between pre-releases and up to `X.Y.Z`. Publish them as GitHub pre-releases.
-- The baseline is JDK 21 (8.x; the `6.x` branch stays on JDK 17), Kotlin metadata and API version 2.2, and Spring Boot 4.x (4.0 is the oldest
+- The baseline is JDK 21 (8.x; the `6.x` branch stays on JDK 17), Kotlin metadata and API version 2.2 (`kotlin-stdlib` 2.2.21, `kotlinx-coroutines` 1.10.2 floor; compiled with Kotlin 2.5.0), and Spring Boot 4.x (4.0 is the oldest
   minor that CI tests). Raising any of them is a MAJOR change.
 - What the compatibility promise covers:
   - Covered: `cocache-api` (user API and SPI), the public types of `cocache-core` (including

@@ -237,7 +237,7 @@ testImplementation("me.ahoo.cocache:cocache-test")
 | 套件 | 覆盖 | 你提供 |
 |------|------|--------|
 | `BackendProtocolSpec` | 经 `Suspending.await` 直接调用的 `L1Store` 约定：授予 lease、令牌校验、`L1Fill` 结果、到期时间重设、释放、刷新令牌、回收、批量读写、集合更新、广播帧、订阅时重置，以及（可选）L1 卡顿时读取的 `timeout` 限定这次调用并释放它的 lease | `createBackend()`、`expectedCapabilities`、`elapse(duration)`。可选覆盖 `shortTtl`（默认 300 ms）与 `pause()` |
-| `EngineSpec` | `Cache` 与 `Store`，两个运行时共用你的后端：跨实例单次加载、等待 lease 超时、加载期间的失效、同实例失效与读取的竞态、并发 `put`、读己之写、loader 失败、Redis 失败、失效重试、重连重置、`local-max-age`、批量读、提前刷新、回收、更新的格式、回源并发上限、（可选）L1 卡顿时缓存的 `readTimeout` 限定单 key、批量与条件读取、没有数据源的读取得到 `Lookup.Unknown`（含部分 key 未知的 `getAll`）、外部来源的缓存的未填充未命中与失效重试，以及声明了 `CONDITIONAL` 时的 `Store`：读取不申请 lease、写入标识与摘要（摘要被篡改时读取失败，派生副本计入类型不符）、同步删除，以及条件读、写与删除（含并发“读—改—写”：让所有写入方在同一个摘要上竞争，并断言恰好一个胜出） | `createBackend()`、`expectedCapabilities`、`clock`、`elapse(duration)`、`simulateReconnect()`。可选 `pause()` 与 `writeForeign(storageKey, raw)`。 |
+| `EngineSpec` | `Cache` 与 `Store`，两个运行时共用你的后端：跨实例单次加载、等待 lease 超时、加载期间的失效、同实例失效与读取的竞态、并发 `put`、读己之写、loader 失败、Redis 失败、失效重试、重连重置、`local-max-age`、批量读、提前刷新、回收、更新的格式、回源并发上限、（可选）L1 卡顿时缓存的 `readTimeout` 限定单 key、批量与条件读取、没有数据源的读取得到 `Lookup.Unknown`（含部分 key 未知的 `getAll`）、外部来源的缓存的未填充未命中与失效重试，以及声明了 `CONDITIONAL` 时的 `Store`：读取不申请 lease、写入标识与摘要（摘要被篡改时读取失败，派生副本计入类型不符）、同步删除，以及条件读（`getIfChanged`、`getRemoteWithDigest`）、写与删除（含并发“读—改—写”：让所有写入方在同一个摘要上竞争，并断言恰好一个胜出） | `createBackend()`、`expectedCapabilities`、`clock`、`elapse(duration)`、`simulateReconnect()`。可选 `pause()` 与 `writeForeign(storageKey, raw)`。 |
 | `VersionedSpec` | 需要 `VERSIONED`，覆盖 `VersionedCache` 与 `VersionedStore`。协议（整体写入保存版本、按有符号 64 位整数比较、按版本写入销毁被持有的 lease、带版本的值授予刷新令牌（墓碑不授予）且带版本的内容不被回收、墓碑），以及两个运行时共用你的后端：有序、相等版本幂等、拒绝旧版本且不广播不改寿命（相等的版本不写入但仍在原子与非原子后端上广播，重放因此能补上丢失的发布或淘汰别的节点较旧的 L2 副本）、墓碑挡住迟到的旧版本、按版本写入胜过持有 lease 的回源、回源保存 loader 给出的版本、并发乱序的写入方收敛到最高版本、结果未知后重放安全、`evict` 保留版本而 `purge` 丢掉版本、在 `Store` 的值上被拒绝的淘汰、落在带版本内容上被拒绝的不带版本的 `null`，以及 `VersionedStore` 读取不申请 lease、写入写入标识、墓碑到期 | `createBackend()`、`expectedCapabilities`、`clock`、`elapse(duration)` |
 | `SetEngineSpec` | 需要 `SETS`。两个运行时上的 `SetStore`：原子的并发加入、空集合删除、`put` 与 `putAll` 替换集合、批量读取只发出一次 `readAll`、元素写入拒绝读不懂的内容、写入失败，以及读取失败时回答 `Unknown` | `createBackend()`、`expectedCapabilities`、`clock`、`elapse(duration)` |
 | `MultiNodeSpec` | 三个运行时共用你的后端：失效先于 lease、晚于 lease 且另一实例正在等待、晚于 fill 而早于写 L2；其它实例的写入落在读取与 L2 填充之间；不同实例的并发 `put`（非原子后端上事件逆序到达）；失效重试期间的未命中；全部实例中每个 key 只回源一次、只刷新一次 | `createBackend()`、`expectedCapabilities`、`clock`、`elapse(duration)` |
@@ -268,7 +268,10 @@ protected Set<L1Capability> getExpectedCapabilities() {
 
 ### 接入套件 {#tck-hooks}
 
-套件会用 `HookedBackend` 包装你的后端。它可以注入故障（`failAll`、`failReads`、`failWrites`、`failFill`、`failRelease`，以及在写入到达你的存储之前抛出 `L1RejectedException` 的 `rejectWrites`；`deferPuts` 让单 key put 以结果未知的故障失败并暂不执行，直到 `applyDeferredPuts()` 执行它们）、改写读取结果、在读取与 fill 之后以及写入前后执行钩子（从而用 latch 而不是 sleep 编排竞态；`afterPut` 或 `afterInvalidate` 抛出即模拟已生效却报错的写入）、为调用计数（`reads`、`readAlls`、`fills`、`puts`、`putAlls`），还能覆盖 `atomicBroadcast` 来验证非原子路径。你自己的测试也可以用它。
+套件会用 `HookedBackend` 包装你的后端（你自己的测试也可以用，见[测试](../guide/testing.md#faults)）：
+
+- **故障开关：** `failAll`、`failReads`、`failWrites`、`failFill`、`failRelease`、`rejectWrites`（在写入到达存储前抛出 `L1RejectedException`），以及 `deferPuts` / `applyDeferredPuts()`（让单 key `put` 以结果未知失败，稍后再执行）。
+- **钩子与计数：** 改写读取结果（`afterRead`、`afterReadAll`），在读取、填充与写入前后用 latch 编排竞态（`afterFill`、`afterPut`、`beforeInvalidate`、`afterInvalidate`、`afterVersionedWrite`——从 `afterPut` 或 `afterInvalidate` 抛出即模拟已生效却报错的写入），统计调用次数（`reads`、`readAlls`、`fills`、`puts`、`putAlls`），并可覆盖 `atomicBroadcast` 以验证非原子路径。
 
 `elapse(duration)` 必须让你的存储与引擎的时间同时前进：
 
@@ -339,7 +342,7 @@ interface Codec<V> {
 
 - **`decode` 遇到读不了的字节时抛出异常**。有数据源的读取随后按损坏处理：未命中、条件回收（从不回收带摘要的值）、重新加载。没有数据源的读取以 `CacheReadException` 失败。不要返回默认对象。
 - **线程安全、无状态**。一个实例服务所有线程。
-- **从不处理 `null`**。负缓存由引擎处理。
+- **从不处理也不应返回 `null`**。负缓存由引擎处理；`decode` 返回 `null` 时（例如 Jackson 解码 JSON `null`），引擎把该载荷按无法解码处理，而不是不存在。
 - **集合元素的编解码器必须是规范的**。`SetStore` 的成员按编码后的字节比较，所以相等的元素必须总是编码成相同的字节。字段顺序不稳定的 JSON 会破坏这一点。
 - **字节格式是该缓存线格式的一部分**。在运行中的集群里改变它，会让新旧实例互相回收对方的值。不兼容的变更请使用新的命名空间或 key 前缀，或者在滚动期间让 `decode` 同时接受两种形式。
 - **保持载荷小**。所有命令共用一条连接，一个大值会拖慢排在它后面的命令。

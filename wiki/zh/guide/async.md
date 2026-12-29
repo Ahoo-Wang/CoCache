@@ -86,6 +86,7 @@ fun userSpec(repo: ReactiveUserRepository): CacheSpec<String, User> = cacheSpec(
 - 每次调用返回自己的 future。取消它只取消你的等待：共享的加载为其它调用方继续进行，照样写入 Redis。写入的顺序不受影响：写入的第二步失效无论是否取消都会执行。
 - `runtime.close()` 之后，需要 Redis 或 loader 的调用（未命中、任何写入）不执行，以 `IllegalStateException("CacheRuntime closed.")` 失败：`close()` 之后发起的写入从不到达 Redis。运行时关闭时已在执行的调用在下一次等待时同样失败；已经发往 Redis 的写入先完成它的失效。
 - 读取自己 key 的 loader：如果在返回 future 之前这样做，快速失败（`IllegalStateException`）；如果在一次 I/O 之后这样做，调用会一直等到 `load-timeout`。
+- 只想针对暂时的缓存故障降级而不写宽泛的捕获时，使用 `cocache-core` 的 `CacheFailures.recoverTransient(stage) { fallback(it) }`（异步回退返回 `CompletionStage` 时用 `recoverTransientCompose`）：它先解包 `CompletionException` / `ExecutionException` 再按 `CacheFailures.isTransient` 判断，非暂时性失败（`Error`、`CancellationException`、`InterruptedException`、`ForeignFormatException`、loader 自身异常）原样传播。`CacheWriteException.outcomeUnknown` 为 `true` 时不要盲目重试非幂等写入（见[读取：存在、不存在与未知](./caches.md#unknown)）。
 
 ## Spring Cache {#spring-cache}
 

@@ -95,6 +95,8 @@ loader 的协程仍处于活动状态时，如果 loader 自己抛出 `Cancellat
 
 挂起方法抛出原始异常，即使在协程的调试模式下也是同一个实例：你的 loader 的异常（或 `SourceLoadCancelledException`，见[数据源](#loader)）、`CacheReadException`、`CacheWriteException`、`SourceLoadRejectedException`、`SourceLoadTimeoutException` 等，从不包装为 `CompletionException`。`runtime.close()` 之后，需要 Redis 或 loader 的调用不执行，抛出 `IllegalStateException("CacheRuntime closed.")`，同[异步视图](./async.md#exceptions)。
 
+在 `suspend` 函数中只想针对暂时的缓存故障降级、同时保留 `CancellationException` 与非暂时性错误（`ForeignFormatException`、loader 自身异常）传播时，使用 `cocache-core` 的内联方法 `CacheFailures.recoverTransient({ users.get(id) }) { fallback(it) }`（见[读取：存在、不存在与未知](./caches.md#unknown)）。
+
 协程的调试模式在 JVM 带 `-ea` 时自动开启，这时 kotlinx-coroutines 会在你自己的代码中做两件事：
 - 异常穿过它的边界（`withContext`、`Deferred.await`）时，可能抛出补全了堆栈的异常副本（原始异常是它的 `cause`）；CoCache 自己的方法总是抛出原始异常；
 - 在线程名后加上 ` @coroutine#N`。
@@ -138,4 +140,4 @@ class ProfileController(
 }
 ```
 
-完整版本见 [`cocache-example`](https://github.com/Ahoo-Wang/CoCache/tree/main/example)：`CoroutineController` 用 `cache.suspending()` 读取、使用调用级 loader、写后失效；`UserCacheConfiguration` 中的 `profile` 缓存用 `suspendingLoader { … }` 声明数据源。
+完整 WebFlux 示例见 [`cocache-example`](https://github.com/Ahoo-Wang/CoCache/tree/main/example)：`CoroutineController`、`FlagController` 与 `TestController` 均在 `suspend fun` 处理器中使用 `suspending()` 视图（同步的 `JoinCache.getAll` 经 `withContext(Dispatchers.IO)` 卸载），`@Cacheable(sync = true)` 返回 `Mono<User>` 使 Spring Cache 走非阻塞的 `retrieve`，`UserCacheConfiguration` 中的 `profile` 缓存则用 `suspendingLoader { … }` 声明数据源。

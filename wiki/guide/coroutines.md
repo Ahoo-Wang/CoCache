@@ -95,6 +95,8 @@ Cancelling a coroutine that is waiting on the cache ends only that wait. A load 
 
 The suspending methods throw the original exception, the same instance even in coroutine debug mode: your loader's exception (or `SourceLoadCancelledException`, see [Data sources](#loader)), `CacheReadException`, `CacheWriteException`, `SourceLoadRejectedException`, `SourceLoadTimeoutException` and so on. They are never wrapped in `CompletionException`. After `runtime.close()`, a call that needs Redis or the loader throws `IllegalStateException("CacheRuntime closed.")` without running, as on the [async view](./async.md#exceptions).
 
+To fall back only on transient cache failures inside a `suspend` function without swallowing `CancellationException` or non-transient errors (`ForeignFormatException`, loader exceptions), use the inline `CacheFailures.recoverTransient({ users.get(id) }) { fallback(it) }` from `cocache-core` ([reading: present, absent, or unknown](./caches.md#unknown)).
+
 In coroutine debug mode, which is on whenever the JVM runs with `-ea`, kotlinx-coroutines does two things in your own code:
 - when an exception crosses one of its boundaries (`withContext`, `Deferred.await`), it may rethrow a copy with a recovered stack trace (the original is its `cause`); CoCache's own methods always throw the original;
 - it adds ` @coroutine#N` to thread names.
@@ -138,4 +140,4 @@ class ProfileController(
 }
 ```
 
-The [`cocache-example`](https://github.com/Ahoo-Wang/CoCache/tree/main/example) app has the complete version: `CoroutineController` reads with `cache.suspending()`, uses a per-call loader, and invalidates after a write; the `profile` cache in `UserCacheConfiguration` declares its source with `suspendingLoader { … }`.
+The [`cocache-example`](https://github.com/Ahoo-Wang/CoCache/tree/main/example) app shows the full WebFlux pattern: `CoroutineController`, `FlagController`, and `TestController` call `suspending()` views from `suspend fun` handlers (offloading synchronous `JoinCache.getAll` with `withContext(Dispatchers.IO)`), `@Cacheable(sync = true)` returns `Mono<User>` so Spring Cache routes through non-blocking `retrieve`, and the `profile` cache in `UserCacheConfiguration` declares its source with `suspendingLoader { … }`.

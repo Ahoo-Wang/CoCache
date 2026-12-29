@@ -117,7 +117,7 @@ interface UserCache : Cache<String, User>          // 由 @Cacheable(sync = true
 ```
 
 - **未命中是“未填充”。** Redis 中没有这个 key 时，不带 loader 的读取返回 `null`（`Lookup.Absent`）。这个答案进入 L2，与任何填充一样受栅栏保护，限龄 `absent-ttl` 与 `local-max-age`；但自带 loader 的调用不接受它：`get(key) { … }` 照常加载。Redis 中什么也不写。
-- **Redis 读失败时，不带 loader 的读取没有答案**：得到 [`Lookup.Unknown`](./caches.md#unknown)，`get` 抛出 `CacheReadException`。“不存在”是安全答案时，声明 `unknownRead = UnknownReadMode.ABSENT`（`@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)`）。带调用级 loader 的读取由 `read-failure` 决定，默认从那个 loader 加载。
+- **Redis 读失败时，不带 loader 的读取没有答案**：得到 [`Lookup.Unknown`](./caches.md#unknown)，`get` 抛出 `CacheReadException`。“不存在”是安全答案时，声明 `unknownRead = UnknownReadMode.ABSENT`（`@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)`）。带调用级 loader 的读取由 `read-failure` 决定，默认从那个 loader 加载。不带 loader 的读取与并发调用方的调用级加载合并时，若那次加载失败、被拒绝或超时，它不会继承那次加载的异常，而是自己去问 Redis。
 - **读不懂的内容**使不带 loader 的读取抛出 `CacheReadException`；带 loader 的读取回收它并重新加载。更高版本的 CoCache 写入的内容读作未填充。
 
 外部来源的 `Cache` 只用于*能*由调用方重建的数据。唯一副本在 Redis 中的数据属于 [`Store`](./store.md)：声明成 `Cache` 的话，它会在一小时后过期，被重试的 `invalidate` 还可能删掉其间写入的值。
@@ -144,7 +144,7 @@ users.invalidate(id)           // 每个实例丢弃该 key；下一次读取加
 ```
 
 - `invalidate` 与 `invalidateAll` 删除 Redis 中的 key、销毁加载 lease 并广播，开始于变更之前的加载因此无法把旧结果写回。在 Spring 事务中，用 [`TransactionalInvalidator`](./freshness.md#transactions) 让它在提交之后执行。
-- `put(key, value)` 与 `putAll(entries)` 覆盖 Redis 并广播同样的失效，但不填充本实例的 L2。`put(key, value, ttl)` 指定寿命。优先用 `invalidate`：它不可能缓存一个与数据源不一致的值（见 [`invalidate` 还是 `put`？](./freshness.md#invalidate-vs-put)）。
+- `put(key, value)` 与 `putAll(entries)` 覆盖 Redis 并广播同样的失效，但不填充本实例的 L2。`put(key, value, ttl)` 与 `putAll(entries, ttl)` 指定寿命（不加抖动，收敛到 `[1 毫秒, 100 年]` 并受 `cocache.overrides.cache.ttl` 限制）。优先用 `invalidate`：它不可能缓存一个与数据源不一致的值（见 [`invalidate` 还是 `put`？](./freshness.md#invalidate-vs-put)）。
 - 无论哪种调用，返回之后同一实例上的下一次读取都能看到变化。其它实例在失效消息到达后看到。
 
 ## Redis 故障时 {#failures}

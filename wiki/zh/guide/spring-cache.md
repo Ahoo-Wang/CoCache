@@ -130,7 +130,7 @@ classpath 中有 `spring-tx` 时，starter 用 CoCache 的事务装饰器 `Trans
 |------|-------------|------|
 | `@CacheEvict` | `evict(key)` | 登记到事务。提交之后**以及**回滚之后都失效这个 key。 |
 | `@CacheEvict(beforeInvocation = true)` | `evictIfPresent(key)` | 按 Spring 的要求立即失效，同时登记，提交或回滚之后再失效一次。 |
-| `@CachePut` | `put(key, value)` | 提交之后写入，回滚时丢弃。提交结果未知时改为失效这个 key。结果为 `null` 时是一次失效，按 `@CacheEvict` 登记。 |
+| `@CachePut` | `put(key, value)` | 提交之后写入，回滚时丢弃。提交结果未知时，或嵌套在另一个事务管理器的读写事务中时（见[详情](./freshness.md#transactions)），改为失效这个 key。结果为 `null` 时是一次失效，按 `@CacheEvict` 登记。 |
 | `@CacheEvict(allEntries = true)` | `clear()` | 提交之后清空本实例的 L2，提交结果未知时同样清空，回滚时丢弃。 |
 | `@CacheEvict(allEntries = true, beforeInvocation = true)` | `invalidate()` | 立即清空本实例的 L2。 |
 
@@ -144,13 +144,14 @@ classpath 中有 `spring-tx` 时，starter 用 CoCache 的事务装饰器 `Trans
 
   不用 starter 时，即使只有一个事务管理器，也要在它上面登记 `TransactionNestingListener`。否则，事务第一次用到 CoCache 是在另一个同步的 `beforeCommit` 中时（如 `@TransactionalEventListener(phase = BEFORE_COMMIT)`），CoCache 认不出已经尝试提交。
 - **后面的驱逐优先**。提交时 CoCache 先执行失效，再执行写入。对同一个 key 先 `@CachePut` 再 `@CacheEvict`，结果是 key 被驱逐；先 `@CacheEvict` 再 `@CachePut`，结果是新值。
-- **savepoint**。`NESTED` 事务（或编程式 savepoint）回滚时，丢弃 savepoint 之后登记的写入，并立即失效已登记的 key。
+- **savepoint**。`NESTED` 事务（或编程式 savepoint）回滚时，丢弃 savepoint 之后登记的写入，并立即失效已登记的 key（以及已加载的 key）。有多个事务管理器时，被丢弃的写入还会登记到事务结束时失效，因为 savepoint 可能属于另一个事务管理器。
 
 ### 事务内的回源 {#transactional-loads}
 
 同步读取还会关注它所在的事务。这包括 `@Cacheable(sync = true)`，以及在任何带数据源的 CoCache 缓存上直接调用的 `get`、`lookup`、`getAll`、`lookupAll` 与 `get(key, loader)`。只作用于 `PlatformTransactionManager` 的读写事务（以及[嵌套在另一个事务管理器的读写事务中](./freshness.md#transactions)的只读事务）；其它只读事务、异步与挂起调用、响应式事务都不受影响。
 
-- **回滚时失效事务加载的内容**（`invalidate-fills-on-rollback`，默认开启）。事务内的加载可能读到你写入但尚未提交的行，并把它缓存到 Redis；Redis 故障时只缓存到本实例的 L2。CoCache 记录事务加载进缓存的每个 key，在事务回滚、提交结果未知，或 `NESTED` 事务回滚到 savepoint 时失效它们。提交时不动它们：那是已提交的数据。例外是回滚过 savepoint 的事务：Spring 先调用全部同步的 `savepointRollback`，再回滚数据库，其它同步在这里读取缓存时加载到的是即将回滚的行。因此这样的事务提交时同样失效它加载过的全部内容，在推迟的 `@CachePut` 写入之前执行，这些写入保留。回滚时已经加载过的 key 在事务的其余部分也与已登记的 key 一样私有加载。正常结束的嵌套事务不改变什么。不需要登记任何东西，从不调用 `@CacheEvict` 的事务也在覆盖范围内。回滚之前，其它调用方仍可能从 Redis 读到未提交的值：回滚把这个窗口从 `ttl` 缩短到事务的时长。
+- **回滚时失效事务加载的内容**（`invalidate-fills-on-rollback`，默认开启）。事务内的加载可能读到你写入但尚未提交的行，并把它缓存到 Redis；Redis 故障时只缓存到本实例的 L2。CoCache 记录事务加载进缓存的每个 key，在事务回滚、提交结果未知，或 `NESTED` 事务回滚到 savepoint 时失效它们。不需要登记任何东西，从不调用 `@CacheEvict` 的事务也在覆盖范围内。回滚之前，其它调用方仍可能从 Redis 读到未提交的值：回滚把这个窗口从 `ttl` 缩短到事务的时长。
+  - *savepoint 例外：* 普通提交不动已加载的 key，正常结束的嵌套事务也不改变什么。但回滚过 savepoint 的事务不同：Spring 先调用全部同步的 `savepointRollback`，再回滚数据库，其它同步在这里读取缓存时加载到的是即将回滚的行。因此这样的事务提交时同样失效它加载过的全部内容（在推迟的 `@CachePut` 写入之前执行，这些写入保留），且回滚时已经加载过的 key 在事务的其余部分也与已登记的 key 一样私有加载。
 - **已登记的 key 私有加载**（`fill-in-transaction`，默认 `registered-keys`）。一个 key 在事务中登记失效之后（`@CacheEvict`、`TransactionalInvalidator`），同一事务内再次加载它不碰 Redis、L2 与其它调用方：值只交给这次调用，计入 `cocache.fills.gated`。登记时还会立即丢弃本实例的副本，所以事务内的下一次读取未命中，加载到你自己的写入。这不是保证：其它线程可能先把已提交的值放回 L2。`private` 让读写事务内的全部加载都是私有的，L2 未命中的读取因此每次都调用数据源；`allow` 关闭这一机制。
 - **其它调用方不共享事务内的加载**。事务内的调用方领头加载时，同一实例上并发的调用方各自加载，而不是拿它可能永远不会提交的结果。
 
@@ -240,4 +241,4 @@ class CacheConfig {
 
 管理器提供的是该 `CacheRuntime` 中已经创建的缓存。缓存可能在 Spring 第一次查找时还没有创建（延迟创建的 bean）时，用 `CoCacheSpringCacheManager(runtime, createDeclared)`（`createDeclared` 是 `java.util.function.Consumer<String>`）：名称不在运行时中时，管理器先调用 `createDeclared.accept(name)`，再查一次，它因此可以创建以该名称声明的缓存，starter 的管理器就是这样做的。lambda 把提交之后的失败交给拦截器的错误处理器，每次失败时才取得，此时容器已经启动。不传时装饰器使用 `SimpleCacheErrorHandler`，这些失败只记录日志。不使用事务时去掉装饰器即可。
 
-要[关注事务内的回源](#transactional-loads)，构建运行时时传入 `TransactionalFillObserver`：`CacheRuntime.builder().backend(backend).fillObserver(TransactionalFillObserver()).build()`。它的构造函数接受上述两项配置。
+要[关注事务内的回源](#transactional-loads)，构建运行时时传入 `TransactionalFillObserver`：`CacheRuntime.builder().backend(backend).fillObserver(TransactionalFillObserver()).build()`。它的构造函数接受上述两项配置。不用 starter 且使用事务时，还要在每个 `ConfigurableTransactionManager` 上登记 `TransactionNestingListener(tm)`（`tm.addListener(TransactionNestingListener(tm))`），以启用多事务管理器嵌套跟踪以及 `beforeCommit` 首次登记时的提交尝试识别。

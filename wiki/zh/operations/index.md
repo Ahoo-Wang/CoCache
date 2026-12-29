@@ -31,7 +31,7 @@ CoCache 根据 `spring.data.redis.*` 自建 Lettuce 客户端，不共用应用�
 
 | 项 | 要求 |
 |----|------|
-| 版本 | **Redis 7.0 及以上**。`sharded` 模式用到 `SPUBLISH`；下面的 [ACL](#acl) 按 Redis 7 编写，Redis 7 按调用方的权限检查脚本用到的命令与 key。Valkey 7.2+ 实现了同样的命令。CI 在单机 Valkey 8 上运行 Redis 后端与 starter 测试 |
+| 版本 | **Redis 7.0 及以上**。`sharded` 模式用到 `SPUBLISH`；下面的 [ACL](#acl) 按 Redis 7 编写，Redis 7 按调用方的权限检查脚本用到的命令与 key。Valkey 7.2+ 实现了同样的命令。CI 在单机 Valkey 9 上运行 Redis 后端与 starter 测试 |
 | 客户端 | Lettuce，由 starter 引入。不支持 Jedis；引入 Lettuce 不影响应用自己基于 Jedis 的客户端 |
 | 脚本 | 必须允许 `EVAL` / `EVALSHA`。脚本不带 shebang 标志。[只读](#read-only)的存储改以 `EVALSHA_RO` / `EVAL_RO` 发出读取（Redis 7.0+、Valkey 7.2+） |
 | Pub/Sub | `SUBSCRIBE` / `PUBLISH`，`sharded` 模式下为 `SSUBSCRIBE` / `SPUBLISH` |
@@ -174,15 +174,15 @@ CoCache 的 Redis 用户需要以下权限：
 | key | 对你的 key 前缀可读写（默认 `~cocache:*`）。`pubsub` 模式下还需要探测 key `cocache:!probe:{a}`，`~cocache:*` 已经包含它 |
 | 频道 | 每个前缀的 `&{keyPrefix}inv:*`（默认 `&cocache:inv:*`）。`pubsub` 模式下还需要 `&cocache:!probe:*`，否则后端退回非原子广播 |
 | 直接调用的命令 | `EVALSHA`、`EVAL`（`NOSCRIPT` 后的回退）、`PING`（心跳）、`PUBLISH`、`SUBSCRIBE`、`UNSUBSCRIBE`，`sharded` 模式下为 `SPUBLISH`、`SSUBSCRIBE`、`SUNSUBSCRIBE`，以及连接命令（`HELLO`、`AUTH`、`CLIENT`、`SELECT`）。使用 `Store`、`VersionedStore` 或 `SetStore` 时还需要 `INFO`，供[启动时的驱逐检查](#maxmemory-policy)使用 |
-| 脚本内的命令 | Redis 7 同样按调用方的 ACL 检查：`PUBLISH`（`pubsub` 模式）、`GET`、`GETRANGE`、`STRLEN`、`SET`、`DEL`、`PTTL`、`TYPE`、`HGETALL`、`HKEYS`、`HMGET`、`HSET`、`HDEL`、`HLEN`、`PEXPIRE`、`PERSIST`、`SETRANGE`、`TIME` |
+| 脚本内的命令 | Redis 7 同样按调用方的 ACL 检查：`PUBLISH`（`pubsub` 模式）、`GET`、`GETRANGE`、`STRLEN`、`SET`、`DEL`、`PTTL`、`TYPE`、`HKEYS`、`HMGET`、`HSET`、`HDEL`、`HLEN`、`PEXPIRE`、`PERSIST`、`SETRANGE`、`TIME` |
 
 一个起点（已在 Redis 7.4 上以该用户执行全部 CoCache 脚本验证）：
 
 ```
-ACL SETUSER cocache on >change-me ~cocache:* &cocache:inv:* &cocache:!probe:* +@connection +evalsha +eval +publish +subscribe +unsubscribe +spublish +ssubscribe +sunsubscribe +info +get +getrange +strlen +set +del +pttl +type +hgetall +hkeys +hmget +hset +hdel +hlen +pexpire +persist +setrange +time
+ACL SETUSER cocache on >change-me ~cocache:* &cocache:inv:* &cocache:!probe:* +@connection +evalsha +eval +publish +subscribe +unsubscribe +spublish +ssubscribe +sunsubscribe +info +get +getrange +strlen +set +del +pttl +type +hkeys +hmget +hset +hdel +hlen +pexpire +persist +setrange +time
 ```
 
-脚本以 `HMGET` 读集合的格式字段，写回与释放令牌时以 `GETRANGE` 只读头部的开头，条件读写以 `GETRANGE` 与 `STRLEN` 只读头部，条件回收使用 `HGETALL`。用户缺少脚本调用的某条命令时，读取、写回与条件读写会以 ACL 错误失败（措辞随 Redis 版本不同）。
+脚本以 `HMGET` 读集合的格式字段，写回与释放令牌时以 `GETRANGE` 只读头部的开头，条件与带版本读写以 `GETRANGE` 与 `STRLEN` 只读头部，集合读取与条件回收使用 `HKEYS`（不再使用 `HGETALL`）。用户缺少脚本调用的某条命令时，读取、写回与条件读写会以 ACL 错误失败（措辞随 Redis 版本不同）。
 
 创建缓存时，CoCache 像之后的写入一样向该缓存的频道发布一个空帧。ACL 不放行这个频道时，创建以 `IllegalStateException` 失败，信息给出要放行的模式，例如 `[&cocache:inv:*]`。否则之后的每次写入都会先修改 Redis、再在广播处失败，其它实例陈旧到 `local-max-age`。
 

@@ -74,9 +74,9 @@ views.invalidateIfNewer(id, deletedAtVersion)     // deletion: a tombstone that 
 views.getVersioned(id)                            // Versioned(view, version), or null
 ```
 
-- `putIfNewer` writes only a version greater than the one in Redis, in one script, and returns `Written`. An equal or older version returns `Stale(current)` and changes nothing.
+- `putIfNewer` writes only a version greater than the one in Redis, in one script, and returns `Written`. An equal or older version returns `Stale(current)` and changes nothing. Versions are signed 64-bit integers and cannot be `Versioned.NO_VERSION` (`Long.MIN_VALUE`), which represents unversioned content and orders before every version.
 - `invalidateIfNewer` writes a tombstone. Readers see the key as absent without calling the loader, and `putIfNewer` with that version or an older one returns `Stale`. A newer version can bring the key back.
-- `getVersioned` reads through like `get` and returns the version too: `null` for a tombstone or an absent key.
+- `getVersioned` reads through like `get` and returns the version too: `null` for a tombstone or an absent key (`Versioned.NO_VERSION` if the source returned an unversioned value).
 - Both writes take an optional lifetime: `putIfNewer(key, value, version, ttl)` and `invalidateIfNewer(key, version, ttl)`. A `null` `ttl` means the policy's lifetime, as without it (`ttlOf` first; `tombstone-ttl` for a tombstone), so a writer whose lifetime is optional (`ttl: Duration?`) passes it straight through, with no branch.
 - `invalidate` versus `delete` follows the type's role: a derived copy can be rebuilt from its source, so removing it is invalidating; an authoritative copy can't, so removing it is deleting (`VersionedStore.deleteIfNewer`).
 
@@ -91,7 +91,7 @@ The actuator endpoint's per-key `DELETE` runs `evict` on a `VersionedCache`, and
 
 ## Refresh-ahead {#refresh-ahead}
 
-A `VersionedCache` refreshes ahead like a `Cache` when `refresh-window` is set, including from `cocache.defaults.cache.refresh-window` when the declaration doesn't write it. The refresh writes back only a version at least as new as the one in Redis, and the instance's local copy never moves back to an older version: when the source returns an older one (the writer pushed ahead of it), the instance keeps its copy and tries again after a back-off. The kept copy still expires when the value in Redis does, even after a slow load. When the writer pushes every version anyway, turn refresh-ahead off with `refreshWindow = off()` in `policy { … }` or `cocache.caches.[name].refresh-window: off`.
+A `VersionedCache` refreshes ahead like a `Cache` when `refresh-window` is set, including from `cocache.defaults.cache.refresh-window` when the declaration doesn't write it. Tombstones (`Versioned(null, version)`) never trigger refresh-ahead. The refresh writes back only a version at least as new as the one in Redis, and the instance's local copy never moves back to an older version: when the source returns an older one (the writer pushed ahead of it), the instance keeps its copy and tries again after a back-off. The kept copy still expires when the value in Redis does, even after a slow load. When the writer pushes every version anyway, turn refresh-ahead off with `refreshWindow = off()` in `policy { … }` or `cocache.caches.[name].refresh-window: off`.
 
 ## Defaults and configuration {#defaults}
 

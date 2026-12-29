@@ -58,7 +58,7 @@ while (true) {
 }
 ```
 
-- `getRemoteWithDigest(key)` (since 8.3.0): reads Redis once and returns `ConditionalGet.Current` (`Present(value, digest)` or `Absent`, never `Unchanged`). Use it for the read of a read-modify-write where `putIfMatch` or `deleteIfMatch` needs the digest.
+- `getRemoteWithDigest(key)` (since 8.3.0): reads Redis once and returns `ConditionalGet.Current` (`Present(value, digest)` or `Absent`, never `Unchanged` — exhaustive 2-branch Kotlin `when` and Java 21 `switch`). Use it for the read of a read-modify-write where `putIfMatch` or `deleteIfMatch` needs the digest. Like `getIfChanged`, it runs the conditional-read script without querying `PTTL`, so it does not record `observedEntryTtl` for the eviction check.
 - `putIfMatch(key, expected, value)`: one atomic compare-and-write; `expected = null` means "only if Redis holds no value" (absent, lease or negative entry). A conflict changes nothing and broadcasts nothing. A write behaves like `put` (TTL, fencing, no L2 fill).
 - `deleteIfMatch(key, expected)`: one atomic compare-and-delete; returns `ConditionalDelete.Deleted` or `Conflict(current)`. Synchronous and never retried, like `delete`.
 - `getIfChanged(key, known)`: `Unchanged` without transferring the value when its digest still equals `known`, otherwise `Present(value, digest)` or `Absent`. Use it to revalidate a value held in memory.
@@ -110,7 +110,8 @@ fun rename(id: String, name: String) {
 - `REQUIRES_NEW` invalidates when it ends; without an active transaction it invalidates immediately. Registrations from another synchronization's `afterCommit` or `afterCompletion` are not lost.
 - Only thread-bound transactions are visible. In a reactive transaction (R2DBC, `@Transactional` suspend functions) it invalidates immediately, before the commit; invalidate after the transaction ends instead.
 - It takes a `Cache` (derived copies only); for a join view, pass the component cache. Authoritative writes are synchronous: make them part of the operation, not an after-commit step.
-- Through the transaction-aware cache manager, `@CacheEvict` is registered like `TransactionalInvalidator` (invalidated after the commit and after a rollback), and `@CachePut` is written after the commit, dropped on rollback, and turned into an invalidation when the commit outcome is unknown (see `spring-cache.md`).
+- Through the transaction-aware cache manager, `@CacheEvict` is registered like `TransactionalInvalidator` (invalidated after the commit and after a rollback), and `@CachePut` is written after the commit, dropped on rollback without a commit attempt, and turned into an invalidation when the commit outcome is unknown or when a rollback is reported after a commit attempt (see `spring-cache.md`).
+- Nested transactions across multiple `PlatformTransactionManager`s: the starter registers `TransactionNestingListener` on every `ConfigurableTransactionManager`, handing inner invalidations, fills and discarded writes to the nearest visible outer transaction (an inner `@CachePut` becomes an invalidation at inner commit and again after the outer transaction ends, never replayed). Without Spring Boot, register `TransactionNestingListener` on each `ConfigurableTransactionManager` even with a single manager so a first registration inside another synchronization's `beforeCommit` (such as `@TransactionalEventListener(phase = BEFORE_COMMIT)`) still detects a commit attempt.
 
 ## Writers outside the application
 

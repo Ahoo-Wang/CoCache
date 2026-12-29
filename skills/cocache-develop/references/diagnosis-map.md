@@ -16,9 +16,9 @@ Use this map to locate the first incorrect stage before changing anything. Prefe
 |---|---|
 | `GET /actuator/cocache/{name}/{key}` | L2 and L1 state of one encoded key, without loading, filling or counting |
 | `GET /actuator/cocache/{name}` | Per-instance counters: loads, L1 hits, misses, lease waits, fill rejections, degraded fills, reclaims, resets, dropped invalidations, `readsUnknown`, `typeMismatches`, `unversionedAbsentRefusals` |
-| `GET /actuator/health/cocache` | `heartbeat.error`, `commandConnection.error`, `channelMode`, `atomicBroadcast`, `pendingInvalidations` |
+| `GET /actuator/health/cocache` | `heartbeat.error` (including `Unconfirmed subscriptions: ...` in both `pubsub` and `sharded` modes), `commandConnection.error`, `channelMode`, `atomicBroadcast` (`"not-probed"` before the first read-write store), `pendingInvalidations` |
 | Micrometer `cocache.*` meters (tag `cache`) | Rates over time; L2 hits only with `cocache.metrics.local-hits=true`; the backend meter `cocache.redis.releases.abandoned` has no tag |
-| Logs | `Cache[x] - created as <type> on namespace[...]` (the declared type; `unlayered` when no `cocache.*` property reaches it), `Invalidation channel heartbeat failed`, `Command connection[...] failed N heartbeats in a row - force reconnect`, `... put [...] failed, retrying the invalidation.` (an outcome-unknown put, compensated), `... dropped: L1 keeps the stale value ...`, `corrupted payload, reclaim and reload` |
+| Logs | `Cache[x] - created as <type> on namespace[...]` (the declared type; `unlayered` when no `cocache.*` property reaches it), `Invalidation channel heartbeat failed`, `subscribed on a connection this node does not watch, the client's topology view may be outdated`, `Command connection[...] failed N heartbeats in a row - force reconnect`, `... put [...] failed, retrying the invalidation.` (an outcome-unknown put, compensated), `... dropped: L1 keeps the stale value ...`, `corrupted payload, reclaim and reload` |
 | Read-only `redis-cli` | `TYPE`, `PTTL`, `GETRANGE key 2 2` (state byte `V`/`M`/`L`, and `E` for an evicted versioned key), `PUBSUB NUMSUB {keyPrefix}inv:{namespace}` (`PUBSUB SHARDNUMSUB` in `sharded` mode), `CLIENT LIST` with `cocache.redis.client-name` |
 
 ## Reading a key inspection
@@ -47,7 +47,7 @@ Use this map to locate the first incorrect stage before changing anything. Prefe
 | `cocache.type.mismatch` rising | Declarations of that namespace in every application | A `Cache` or `VersionedCache` shares a namespace with a `Store` | Give each type its own namespace |
 | A deleted row keeps reloading from a `VersionedCache` | `cocache.fill.unversioned.absent`, its warning | The versioned loader returns a plain `null` over versioned content | Return `Versioned(null, version)` for deletions |
 | Commands time out on one instance only (`Command timed out after ...`) | Health `commandConnection.error`, `Command connection[...]` logs | A half-open command connection (dropped by a NAT, proxy or load balancer), or one ping stuck behind a large value | Expected to heal: the connection is dropped and reconnected after `command-heartbeat-failures` failed pings; writes in flight then fail with an unknown outcome; fix the network path if it recurs |
-| Hit rate collapsed, `cocache.local.size` near zero | Health `heartbeat.error`, `cocache.resets` rate | Heartbeat failing: `PING` denied (`NOPERM`), network dropping connections, `command-timeout` too low | Allow `PING`, fix the network path, raise `command-timeout` |
+| Hit rate collapsed, `cocache.local.size` near zero | Health `heartbeat.error`, `cocache.resets` rate, channel logs | Heartbeat failing (`PING` denied `NOPERM`, network dropping connections, `command-timeout` too low), or `Unconfirmed subscriptions: ...` (resubscription rejected after reconnect e.g. `CROSSSLOT`/`BUSY`/`OOM`/`NOPERM`, or in `sharded` mode on Cluster an outdated topology view after slot migration / `MOVED` to an unmapped address) | Allow `PING`/channel ACL, fix the network or cluster state, raise `command-timeout`, or enable adaptive topology refresh on a custom `RedisClusterClient` |
 | Source overloaded or `SourceLoadRejectedException` | `cocache.loads`, `remote.failures`, `degraded.fills`, `resets` | Redis failing, synchronized expiry (tiny jitter), cold L1 after resets, uncached key patterns | Handle rejections; raise `load-max-concurrent` only with source headroom; keep jitter; refresh-ahead; `KeyFilter` |
 | Several loads per key across instances | `lease.wait.timeouts` vs `lease.waits` | Loader slower than `lease-wait` | Raise `lease-wait`, keep `lease-ttl` above the worst case, or speed up the loader |
 | `pendingInvalidations` above zero, `invalidations.dropped` rising | Redis availability, `ERROR` dropped log | `Cache.invalidate`, or the compensation of an outcome-unknown `Cache.put`, cannot reach Redis | Restore Redis; re-invalidate dropped keys; consider `invalidate-failure: throw` |
@@ -63,7 +63,7 @@ Use this map to locate the first incorrect stage before changing anything. Prefe
 
 | Message (abridged) | Cause |
 |---|---|
-| `cocache.caches configures undeclared caches [x]` | Typo in a cache name under `cocache.caches` |
+| `cocache.caches configures undeclared caches [x]` / `cocache.caches contains keys that differ only in case` | Typo in a cache name under `cocache.caches`, or duplicate keys differing only in case (e.g. YAML vs env var) |
 | `... must be positive`, `refreshWindow ... must be less than ...` | Invalid policy after all layers, from the declaration or a `cocache.caches.[name]` field (a conflict caused only by a global layer turns the window off instead) |
 | `<key>: "60" needs a unit ...` | A duration without a unit; write `60s`, `5m` or `PT2M` (`ms` under `cocache.redis`) |
 | `... doesn't apply to ...`, `... is locked by ...; list ... in ....unlock` | A per-cache key the type does not have (fails unless `cocache.caches-validation: warn`), or a field a library locked |
@@ -79,8 +79,8 @@ Use this map to locate the first incorrect stage before changing anything. Prefe
 | `UnsupportedOperationException` creating a cache | The backend lacks the type's L1 capability (conditional, versioned, sets) |
 | `no CoherenceBackend is available` | No Redis connection details and no backend; configure Redis, `cocache.backend: memory` locally, or a backend bean |
 | `CoCache does not support Redis master-replica` | Static master-replica topology |
-| `RedisConnectionException` / `Command timed out` creating `cocacheBackend` | Redis unreachable at startup (eager connect and probe) |
-| `NOPERM` creating a cache | ACL denies keys or channels |
+| `RedisConnectionException` / `Command timed out` creating `cocacheBackend` | Redis unreachable at startup (eager connect) |
+| `NOPERM` / `Read-only store of ...` creating a cache | ACL denies keys, channels, or read-only script commands (`EVALSHA_RO` needs Redis 7.0+ / Valkey 7.2+ and `%R~`) |
 | `@Cacheable without sync = true on CoCache caches` | `require-sync: true` and a non-sync method |
 | `Join cache[x] - ...` | Bad `@JoinCacheable` names, types or extractor options |
 

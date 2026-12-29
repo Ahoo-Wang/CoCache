@@ -156,6 +156,7 @@ cocache.redis.command-timeout: "1500" needs a unit, e.g. 1500ms, 5m, PT2M.
 | `unlimited` | `load-max-concurrent` | 不限制。`0` 会失败。 |
 
 - 除 `refresh-window: 0s` 之外，只有 `ttl-jitter`、`lease-wait` 与 `load-acquire-timeout` 可以为 `0s`；其它时长都必须为正。任何时长都不能为负，也不能超过 100 年。100 年的上限在创建缓存时检查，所以只让这个值作用到的缓存失败。
+- 正的亚毫秒时长（例如 `500us`）在毫秒粒度的边界（TTL、`local-max-age`、`degraded-local-max-age`、`refresh-window`、重试退避调度、Redis `heartbeat`、`store-eviction-check-interval`）向上钳位到 `1ms`，而不是截断为 `0`；`0s` 保持其原有语义。
 - `load-max-concurrent` 与 `local-maximum-size` 必须是正整数。
 - 值在配置绑定时解析，所以写错的值即使没有缓存用到它也会让启动失败。
 - **注解仍按秒**：`@CoCache(ttl = 600)` 是 10 分钟。注解属性是由编译器检查的数字，`UNSET` 与 `FOREVER` 是它们的哨兵值。
@@ -174,8 +175,8 @@ cocache:
       read-timeout: 200ms
 ```
 
-- 缓存名不区分大小写匹配，所以环境变量形式也可以：`COCACHE_CACHES_USERCACHE_TTL=10m`。
-- 在 YAML 中给缓存名加上引号与方括号（`"[UserCache]"`），保持原样。
+- 缓存名不区分大小写匹配，所以环境变量形式也可以：`COCACHE_CACHES_USERCACHE_TTL=10m`。`cocache.caches` 中如果出现只差大小写的两个键（如 YAML 中的 `UserCache` 与环境变量中的 `usercache`），绑定时即启动失败；每个缓存只用一种拼写。
+- 在 YAML 中给缓存名加上引号与方括号（`"[UserCache]"`），保持原样。名称含点却漏写方括号（如 `cocache.caches.wow.shop.order.ttl`）会按不认识的键报错，并提示改写为 `cocache.caches.[wow.shop.order].ttl`。
 - 条目是最后一层：无论声明、定制器与覆盖写了什么，它都设置字段，被[锁定](#locks)的字段除外。
 - 名称对应不上任何缓存，或配置项不[适用](#applicability)于该缓存时，默认启动失败（见[校验](#validation)）。
 
@@ -323,7 +324,13 @@ TLS 遵循 Spring Boot 的 SSL bundle（`spring.data.redis.ssl.bundle`）。`red
 
 `VersionedStore` 的墓碑总会过期，但驱逐它只会让迟到的旧版本提前可写，所以墓碑不计入。
 
-缓存的 `ttl` 是 `forever` 时，条目也可能过期：写入时给出 `ttl`（`put(key, value, ttl)`、`putAll(entries, ttl)`、`putIfMatch(…, ttl)`、`putIfNewer(…, ttl)`、`SetStore.put(key, set, ttl)`），或 spec 的 `ttlOf`，写出的 key 带到期时间，例如吊销表的条目。配置里看不出这些条目，每个实例在运行中得知：它第一次写入这样的条目，或从 Redis 读到带到期时间的条目（无论哪个实例写入的）之后，这个缓存在该实例上算作 `ttl` 有限。健康检查的详情立即计入它，不再读取 Redis；出现新的风险时记录告警。启动时看不到这些条目，所以 `fail` 无法因它们让启动失败；从未写入或读到这类条目的实例（或只经 `getIfChanged`、`getRemoteWithDigest` 读取，它们不返回到期时间）仍报告安全。写入自带寿命的条目的权威缓存应当用 `noeviction`。只检查建在 Redis 后端上的运行时，包括自己声明的，以及被包装的 Redis 后端（如 `HookedBackend`）。见 [maxmemory-policy](../operations/index.md#maxmemory-policy)。
+缓存的 `ttl` 是 `forever` 时，条目也可能过期：
+
+- **来源：** 写入时给出 `ttl`（`put(key, value, ttl)`、`putAll(entries, ttl)`、`putIfMatch(…, ttl)`、`putIfNewer(…, ttl)`、`SetStore.put(key, set, ttl)`），或 spec 的 `ttlOf`，会写出带到期时间的 key，例如吊销表的条目。
+- **运行期观测（`observedEntryTtl`）：** 配置里看不出按条目给出的寿命，每个实例在运行中得知。它第一次写入这类条目，或从 Redis 读到带到期时间的条目（无论哪个实例写入的）之后，这个缓存在该实例上算作 `ttl` 有限。健康检查的详情立即计入它、不再读取 Redis，出现新风险时记录告警。
+- **边界：** 启动时看不到这些条目，所以 `fail` 无法因它们让启动失败；从未写入或读到这类条目的实例（或只经不返回到期时间的 `getIfChanged` / `getRemoteWithDigest` 读取）仍报告安全。写入自带寿命的条目的权威缓存应当使用 `noeviction`。
+
+只检查建在 Redis 后端上的运行时，包括自己声明的，以及被包装的 Redis 后端（如 `HookedBackend`）。见 [maxmemory-policy](../operations/index.md#maxmemory-policy)。
 
 检查不止于启动：
 
@@ -367,7 +374,7 @@ classpath 中有 `spring-boot-starter-actuator` 时：
 | `LOCKED` | 被库锁定（`locked by …`），或被它的约束改变（`constrained by …`） |
 | `UNLOCKED` | 由 `cocache.caches.[name]` 越过锁定设置，已列在 `unlock` 中 |
 
-哨兵值写作 `forever`、`off` 与 `unlimited`，模式为小写，时长用 ISO-8601（`PT10M`）。没有设置的 `read-timeout` 显示为 `command-timeout`。类路径上有 `spring-tx`、且应用没有声明自己的 `FillObserver` bean 时，`Cache` 与 `VersionedCache` 在策略字段之后另列 `invalidate-fills-on-rollback` 与 `fill-in-transaction`：它们不是策略字段，没有声明层，但全局层与按缓存的层照同样的规则合并。应用自己的 `FillObserver` bean 取代 starter 的那个，这时两个配置项都不起作用。未分层的缓存的 `policy` 为空，两个事务模式取类型默认值。
+哨兵值写作 `forever`、`off` 与 `unlimited`，模式为小写，时长用 ISO-8601（`PT10M`）。没有设置的 `read-timeout` 显示为 `command-timeout`。类路径上有 `spring-tx`、且应用没有声明自己的 `FillObserver` bean 时，`Cache` 与 `VersionedCache` 在策略字段之后另列 `invalidate-fills-on-rollback` 与 `fill-in-transaction`：它们不是策略字段，没有声明层，但全局层与按缓存的层照同样的规则合并。缺少 `spring-tx`，或应用自己的 `FillObserver` bean 取代 starter 的那个时，全局层跳过这两个配置项（在 `skippedConfiguration` 中注明 `requires spring-tx and the starter's transactional FillObserver`），而在 `cocache.caches.[name]` 下设置它们会按 `caches-validation` 处理（默认启动失败）。未分层的缓存的 `policy` 为空，两个事务模式取类型默认值。
 
 ## 启动校验 {#validation}
 
@@ -399,10 +406,10 @@ fun cacheNames(): CacheNameContributor = CacheNameContributor { listOf("revoked-
 
 **锁定**。设置了[被锁定](#locks)字段、却没有在 `unlock` 中列出它的 `cocache.caches.[name]` 条目，无论 `caches-validation` 是什么都让启动失败。修改被锁定的字段或布局、或修改数据来源的定制器同样如此。
 
-**策略**。叠加所有层之后，策略必须自洽：`refresh-window` 必须小于 `ttl − ttl-jitter`（按实际抖动计算），也必须小于 `local-max-age`，否则新副本一出生就在窗口内。校验连锁判定责任在谁：
+**策略**。叠加所有层之后，策略必须自洽：`refresh-window` 必须小于 `ttl − ttl-jitter`（按实际抖动计算），也必须小于 `local-max-age`，否则新副本一出生就在窗口内。校验连锁按违背的不等式分别检查——`{refresh-window, local-max-age}` 与 `{refresh-window, ttl, ttl-jitter}`——来判定责任在谁：
 
-- 全局层（`cocache.defaults` 或 `cocache.overrides`）设置了相关字段（`refresh-window`、`local-max-age`、`ttl`、`ttl-jitter`）之一、而 `cocache.caches.[name]` 一个也没有设置时，这个缓存的窗口被**关闭**。启动日志告警，端点把 `refresh-window` 报告为 `CLAMPED`。运维处处调短 `local-max-age` 不会让应用起不来。例外是库[固定、锁定或约束](#locks)的窗口（来源为 `LOCKED`）：关掉它就推翻了库的决定，所以创建缓存以 `IllegalArgumentException` 失败，信息指出窗口及其被持有的方式，并提示改这个缓存的 `cocache.caches.[name]` 或库的锁定。库锁定的是其它相关字段（如 `local-max-age`）时不算：来自全局层的窗口照常被关闭。
-- 其余情形启动失败：冲突只由声明引起，或 `cocache.caches.[name]` 设置了相关字段之一。例如 `cocache.defaults.cache.ttl: 10m` 加上 `cocache.caches.[UserCache].refresh-window: 20m` 会失败：这个窗口是按缓存的条目要求的。
+- 当**每条**违背的不等式都包含全局层（`cocache.defaults` 或 `cocache.overrides`）设置的字段、且不包含 `cocache.caches.[name]`（或 `unlock`）设置的字段时，这个缓存的窗口被**关闭**。启动日志告警，端点把 `refresh-window` 报告为 `CLAMPED`。运维处处调短 `local-max-age` 不会让应用起不来，即使某个缓存单独设置了 `cocache.caches.[name].ttl`；反过来，无关的全局 `ttl` 默认值也不会掩盖声明或定制器引起的 `local-max-age` 冲突。例外是库[固定、锁定或约束](#locks)的窗口（来源为 `LOCKED`）：关掉它就推翻了库的决定，所以创建缓存以 `IllegalArgumentException` 失败，信息指出窗口及其被持有的方式，并提示改这个缓存的 `cocache.caches.[name]` 或库的锁定。库锁定的是其它相关字段（如 `local-max-age`）时不算：来自全局层的窗口照常被关闭。
+- 其余情形启动失败：违背的不等式只由声明或定制器引起，或 `cocache.caches.[name]` 设置了违背的不等式中的字段之一。例如 `cocache.defaults.cache.ttl: 10m` 加上 `cocache.caches.[UserCache].refresh-window: 20m` 会失败：这个窗口是按缓存的条目要求的。
 
 校验连锁只看全部层叠加之后的结果，所以 `cocache.caches.[name]` 中消除了冲突的条目让缓存带着它的窗口正常创建，即使窗口被库锁定：更长的 `local-max-age`，或对被锁定（不是被固定）的窗口 `unlock: [refresh-window]` 并设 `refresh-window: "off"`。
 

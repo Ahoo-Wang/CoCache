@@ -43,7 +43,7 @@ All declarations of one namespace must use the same type. The type isn't stored 
 | Mistake | Consequence | How you find out |
 |---------|-------------|------------------|
 | The only copy declared as a `Cache` with `externallySourced()` | It expires after the default `ttl` (1 h). A failed `invalidate` is retried later and may delete a value written meanwhile. The Redis eviction check skips it. | The start log names the type of every cache |
-| A rebuildable copy declared as a `Store` | After Redis loses the key, reads return "absent" until someone writes it again. A failed `delete` throws instead of retrying. | Startup warns when a matching `CacheLoader` or `AsyncCacheLoader` bean exists |
+| A rebuildable copy declared as a `Store`, `VersionedStore` or `SetStore` | After Redis loses the key, reads return "absent" (or an empty set) until someone writes it again. A failed delete throws instead of retrying. | Startup warns when a matching `CacheLoader` or `AsyncCacheLoader` bean exists (`<K, V>`, `<K, Versioned<V>>`, or `<K, Set<E>>`) |
 | A `Cache` whose loader isn't found | Startup fails: a `Cache` must have a loader or declare `externallySourced()` | The exception names the interface |
 
 ## Interface caches {#interface}
@@ -93,6 +93,7 @@ Durations are in **seconds**. Every policy attribute defaults to `CoCache.UNSET`
 | `source` | `LOADER` | `Cache` only. `CoCache.Source.EXTERNAL` declares `externallySourced()`: callers supply the values. Can't be combined with `loader`. |
 | `codec` | `""` | Bean name of the `Codec`. Empty: the single bean of type `Codec<V>`, or Jackson. |
 | `unknownRead` | `THROW` | What a read without a loader returns when Redis fails ([`Unknown`](#unknown)): `CoCache.UnknownRead.ABSENT` returns `null`. Only on a `Store`, a `VersionedStore`, or a `Cache` with `source = EXTERNAL`. |
+| `readOnly` | `false` | Authoritative types only (`Store`, `VersionedStore`, `SetStore`). Refuses writes in the application and sends reads as read-only Redis scripts ([read-only instances](./store.md#read-only)). Fails startup on `Cache` or `VersionedCache`. |
 
 `CoCache.FOREVER` is valid only for `ttl` (and for `@CaffeineCache.expireAfterAccess`, where it means off). On any other duration attribute it fails startup. `@CaffeineCache.maximumSize` is a count, not a duration, so `FOREVER` there is simply `Long.MAX_VALUE` entries. Zero is valid only for `ttlJitter` and `refreshWindow`; any other zero duration, and any negative value other than `UNSET`, fails startup.
 
@@ -313,7 +314,7 @@ cacheSpec<String, Session>("SessionCache") {
 }
 ```
 
-A non-null result overrides the policy `ttl` and is not jittered. `null` falls back to the policy. Negative entries always use `absentTtl`, and tombstones use `tombstoneTtl`. The `ttl` property doesn't affect `ttlOf`, except that on a `Cache`, `cocache.overrides.cache.ttl` caps its results ([overrides](./configuration.md#field-layers)), counted in `cocache.ttl.clamped`. `StoreSpec`, `VersionedCacheSpec` and `VersionedStoreSpec` take a `ttlOf` too.
+A non-null result overrides the policy `ttl` and is not jittered. `null` falls back to the policy. Negative entries always use `absentTtl`, and tombstones use `tombstoneTtl`. Per-call lifetimes (`ttlOf` and explicit write `ttl` arguments) are bounded to `[1 ms, 100 years]`, and positive sub-millisecond `Duration` values across millisecond-granularity lifetimes (`ttl`, `absentTtl`, `localMaxAge`, `degradedLocalMaxAge`, `refreshWindow`, `lease.ttl`) are clamped up to `1 ms` instead of truncating to zero. The `ttl` property doesn't affect `ttlOf`, except that on a `Cache`, `cocache.overrides.cache.ttl` caps both `ttlOf` results and explicit write `ttl` arguments ([overrides](./configuration.md#field-layers)), counted in `cocache.ttl.clamped`. `StoreSpec`, `VersionedCacheSpec` and `VersionedStoreSpec` take a `ttlOf` too; `SetStoreSpec` does not.
 
 ## Rejecting impossible keys {#key-filter}
 
@@ -323,7 +324,7 @@ A `KeyFilter` (spec or customizer) is checked after an L2 miss. A key it rejects
 keyFilter = KeyFilter { encodedKey -> !bloom.mightContain(encodedKey) }
 ```
 
-It receives the [encoded key](#storage-keys), without `{keyPrefix}{namespace}:`, and must reject only keys that certainly don't exist. Build the filter from encoded keys: it then keeps answering correctly when the key prefix or namespace changes.
+It receives the [encoded key](#storage-keys), without `{keyPrefix}{namespace}:`, and must reject only keys that certainly don't exist. Build the filter from encoded keys: it then keeps answering correctly when the key prefix or namespace changes. Keep it local and non-blocking (async views call it on the caller's thread). Available on `CacheSpec`, `VersionedCacheSpec`, `StoreSpec` and `VersionedStoreSpec` (not `SetStoreSpec`).
 
 ## Reading: present, absent, or unknown {#unknown}
 
@@ -340,7 +341,7 @@ Every type reads through L2 and Redis. `lookup(key)` tells three answers apart:
 `Lookup.Known` is the sealed supertype of `Present` and `Absent`. A read that only answers returns it and throws where `lookup` would return `Unknown`, so matching its result takes two cases. [`lookupRemote`](./store.md#reading), which reads Redis now on a `Store` or `VersionedStore`, is one. A match over `Lookup` itself still has the three cases above.
 
 - **Who gets `Unknown`:** reads without a source (a `Store`, a `VersionedStore`, a `SetStore`, an externally sourced `Cache` read without a loader), and reads with a source when you set `readFailure = THROW`. By default a read with a source loads from it instead.
-- **`unknownRead`** on a `CacheSpec` (externally sourced only), `StoreSpec` or `VersionedStoreSpec` maps `Unknown` for reads without a loader: `THROW` (default) or `ABSENT`, which returns `null` (`Lookup.Absent`) and caches nothing, so the next read asks Redis again. It applies to `getVersioned` as to `get`, not to `getRemoteWithDigest`, `getIfChanged`, `lookupRemote` or reads with a loader, and a `SetStore` doesn't have it. Set it in the spec, with `@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)` on an interface, in a [customizer](#customizer), or with `cocache.caches.[name].unknown-read` ([configuration](./configuration.md#policy-properties)); no global layer sets it.
+- **`unknownRead`** on a `CacheSpec` (externally sourced only), `StoreSpec` or `VersionedStoreSpec` maps `Unknown` for sourceless reads (`get`, `getAll`, `lookup`, `lookupAll` and their async and suspending views): `THROW` (default) or `ABSENT`, which returns `null` (`Lookup.Absent`) and caches nothing, so the next read asks Redis again. It does **not** apply to `getVersioned`, `getRemoteWithDigest`, `getIfChanged`, `lookupRemote`, or reads with a loader (all of which throw `CacheReadException` on a Redis failure), and a `SetStore` doesn't have it. Set it in the spec, with `@CoCache(unknownRead = CoCache.UnknownRead.ABSENT)` on an interface, in a [customizer](#customizer), or with `cocache.caches.[name].unknown-read` ([configuration](./configuration.md#policy-properties)); no global layer sets it.
 - **`getAll`** finishes every other key first (releasing leases, writing back loads), then throws a `CacheReadException` whose `unknownKeys` are the keys without an answer and whose `partialResult` holds the values it did get. `lookupAll(keys)` returns a `Lookup` for every key instead of throwing.
 - Load timeouts (`load-timeout`) and rejected loads (`load-max-concurrent`) are not Redis failures: they throw their own exceptions, from `lookup` too.
 - Each `Unknown` counts in `cocache.reads.unknown`, including those mapped to absent, and the Redis failure itself in `cocache.remote.failures`.
@@ -353,18 +354,23 @@ Every type reads through L2 and Redis. `lookup(key)` tells three answers apart:
 // Sync or suspending (inline: supports suspend calls and non-local return)
 val user = CacheFailures.recoverTransient({ users[id] }) { fallback(id) }
 
-// Async
+// Async (use recoverTransientCompose when the fallback returns a CompletionStage)
 val future = CacheFailures.recoverTransient(users.async().get(id)) { fallback(id) }
+val composed = CacheFailures.recoverTransientCompose(users.async().get(id)) { fallbackAsync(id) }
 ```
 
 ```java [Java]
 // Sync
 User user = CacheFailures.recoverTransient(() -> users.get(id), e -> fallback(id));
 
-// Async (use recoverTransientCompose when the fallback returns a CompletionStage)
+// Async (use recoverTransientCompose when the fallback is blocking or returns a CompletionStage)
 CompletableFuture<User> future = CacheFailures.recoverTransient(
     users.async().get(id),
     e -> fallback(id)
+);
+CompletableFuture<User> composed = CacheFailures.recoverTransientCompose(
+    users.async().get(id),
+    e -> fallbackAsync(id)
 );
 ```
 
@@ -431,7 +437,7 @@ fun revokedTokens(factory: CoCacheFactory, mapper: ObjectMapper): RevokedTokens 
 ```
 
 - `create(spec)` returns the type matching the spec (`storeSpec` gives a `Store`, and so on). `create(type, spec)` returns a proxy for your interface. The interface must extend the type the spec declares, or that type's async or suspending view (`SuspendingStore` for a `storeSpec`), and every abstract method it redeclares must match one of that type's methods. A class is rejected: the user API types are not for hand-written implementations. Create the cache with `create(spec)` and delegate to it instead. A sealed interface is rejected too, because a JDK proxy can't implement it; a non-sealed interface that extends it works. These checks, and the JDK's own proxy checks, run before the cache is created: a rejected interface registers nothing, so a retry with the same spec and a valid interface succeeds.
-- **Locks.** A library that depends on a field or on its storage layout locks it on creation: `factory.create(spec) { lock(PolicyField.READ_TIMEOUT); lockLayout(LayoutField.KEY_PREFIX) }`. Global layers then skip it, and a `cocache.caches.[name]` entry must `unlock` it explicitly. See [Locking fields](./configuration.md#locks).
+- **Locks and constraints.** A library that depends on a field, invariant, or storage layout declares `Locks` on creation: `lock(PolicyField.READ_TIMEOUT)` and `lockLayout(LayoutField.KEY_PREFIX)` cause global layers to skip them (a `cocache.caches.[name]` entry must list them in `unlock`), `constrain(PolicyField.TTL) { it.finiteOr(Duration.ofMinutes(1)) }` enforces bounds on the effective value, `pin(PolicyField.UNKNOWN_READ, UnknownReadMode.ABSENT)` locks and fixes a field so even `unlock` cannot override it, and `verify { … }` checks the effective spec before creation. See [Locking fields](./configuration.md#locks).
 - **Unlayered caches.** A cache created directly with `CacheRuntime.create` skips every configuration layer: customizers, `cocache.defaults`, `cocache.overrides` and `cocache.caches.[name]` don't apply to it, and it can't be locked. The start log ends its line with `unlayered: …`, the endpoint reports `layered: false`. A `cocache.caches.[name]` entry for it logs a warning when the cache is created and is listed under the endpoint's `ignoredConfiguration`. It doesn't fail startup, because overrides are often written during an incident. Libraries should create their caches through `CoCacheFactory`.
 - **Caches created later.** A library that creates caches after startup, or in a lazily initialized bean, publishes the names it may create with a `CacheNameContributor` bean (`cocache-spring`, so the library doesn't need the starter). An application's `cocache.caches.[name]` entries for them then pass the [name check](./configuration.md#validation) instead of failing startup as undeclared.
 - **Authoritative caches and Redis eviction.** With the starter, a `Store`, `VersionedStore` or `SetStore` created through the `CoCacheFactory` bean is checked against Redis's `maxmemory-policy` when it is created: a risk that would fail startup fails that creation ([eviction check](./configuration.md#eviction-check)). Without the starter, a library checks its authoritative caches itself once it has created them, with the same rule from `cocache-redis`: `StoreEvictionRisk.check(factory.runtime).requireSafe()`. It reads `INFO memory` at most once per primary, throws `IllegalStateException` for a fatal risk, and otherwise returns the verdict: `NotApplicable` when the backend isn't Redis (a wrapper such as `HookedBackend` is seen through) or there is no authoritative cache, `Safe`, or a `Risk` to log. Optional arguments set the mode for `volatile-*` (`StoreEvictionRisk.Mode.WARN` by default) and an assumed policy for a Redis that blocks `INFO`.
@@ -472,7 +478,7 @@ CoCache refuses to start rather than run a cache that can't behave as declared. 
 | An interface that extends none, or more than one, of the five types, or without concrete type arguments; a spec bean whose return type doesn't declare them | Keys, loader, and codec are resolved from those types |
 | Abstract interface method that matches no method of the type it extends | The call would fail at runtime instead |
 | A `Cache` without a matching loader and without `source = EXTERNAL`; a `VersionedCache` without a versioned source; a `CacheSpec` with no source or more than one | A cache must say where its data comes from |
-| `loader` or `source = EXTERNAL` on a `Store`, `VersionedStore` or `SetStore`; `unknownRead` on a `CacheSpec` that has a source; `@CoCache(unknownRead = ABSENT)` on a `Cache` with a loader, a `VersionedCache` or a `SetStore` | These types have no source, or their reads don't take `unknownRead` |
+| `loader` or `source = EXTERNAL` on a `Store`, `VersionedStore` or `SetStore`; `@CoCache(readOnly = true)` on a `Cache` or `VersionedCache`; `unknownRead` on a `CacheSpec` that has a source; `@CoCache(unknownRead = ABSENT)` on a `Cache` with a loader, a `VersionedCache` or a `SetStore` | These types have no source, write to Redis on reads, or don't take `unknownRead` |
 | Several `CacheLoader<K, V>` or `Codec<V>` beans match | A silent pick could use the wrong source or format |
 | A backend whose store lacks what the type needs ([capabilities](#spec-bean)) | The type's operations couldn't work |
 | A `VersionedStore` whose tombstones would never expire | Every deleted key would stay in Redis forever |
@@ -481,7 +487,7 @@ CoCache refuses to start rather than run a cache that can't behave as declared. 
 | Duplicate cache name, prefix-and-namespace pair, or bean name | Two caches would share keys or invalidations |
 | A namespace outside `[A-Za-z0-9._-]+`, such as one with `:` | Its keys could fall inside another namespace's range; move the prefix into `keyPrefix` |
 | `cocache.caches.[name]` for a cache that doesn't exist, or with a key that doesn't apply to the cache's type (unless `cocache.caches-validation: warn`) | Almost always a typo; see [Configuration Reference](./configuration.md#validation) |
-| `cocache.caches.[name]` that sets a field a library locked, without listing it in `unlock`; a customizer that changes a locked field or the data source | The library depends on that value ([locks](./configuration.md#locks)) |
+| `cocache.caches.[name]` that sets a field a library locked without listing it in `unlock`, or sets/lists a field a library `pin`ned; a customizer that changes a locked field, locked layout, or the data source | The library depends on that value ([locks](./configuration.md#locks)) |
 | A duration property without a unit, such as `ttl: 60` | Write `60s`, `5m` or `PT2M` ([durations](./configuration.md#durations)) |
 
-A `Store` or `VersionedStore` interface for which a matching `CacheLoader` or `AsyncCacheLoader` bean exists starts, but logs a warning: the data may belong in a `Cache`. The `toString()` check on key types runs the first time a key of each type is encoded (by any read or write), not at startup.
+A `Store`, `VersionedStore` or `SetStore` interface for which a matching `CacheLoader` or `AsyncCacheLoader` bean exists (`<K, V>`, `<K, Versioned<V>>`, or `<K, Set<E>>`) starts, but logs a warning: the data may belong in a `Cache`, `VersionedCache` or `Cache<K, Set<E>>`. The `toString()` check on key types runs the first time a key of each type is encoded (by any read or write), not at startup.
