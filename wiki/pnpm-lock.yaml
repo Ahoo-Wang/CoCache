@@ -183,7 +183,7 @@ settings:
 
 overrides:
   vite: ^6.4.6
-  katex: ^0.19.4
+  katex: ^0.19.8
 
 importers:
 
@@ -1193,8 +1193,8 @@ packages:
     resolution: {integrity: sha512-5Hh7Y1wQbvY5ooGgPbDaL5iYLAPzMTUrjMulskHLH6wnv/A+1q5rgEaiuqEjB+oxGXIVZs1FF+R/KPN3ZSQYYg==}
     engines: {node: '>=12'}
 
-  katex@0.19.4:
-    resolution: {integrity: sha512-A6BFAST8DIJsneMOcyX59AYfUi7CMul1Mr37YVBLGtXNaSvhY0LBLZPffzlrLtWz2eAtV2DYrR6RkK1rvq2aXw==}
+  katex@0.19.8:
+    resolution: {integrity: sha512-LxT5l41WxAVoEok9I95H12lVeGjuij85b074nPZBCSM4oHrRjPI/XELAq6PcjaAIIYPcl1skt9IvHSHxsUuh8A==}
     hasBin: true
 
   khroma@2.1.0:
@@ -2456,7 +2456,7 @@ snapshots:
 
   internmap@2.0.3: {}
 
-  katex@0.19.4:
+  katex@0.19.8:
     dependencies:
       commander: 15.0.0
 
@@ -2506,7 +2506,7 @@ snapshots:
       dompurify: 3.5.1
       elkjs: 0.12.1
       es-toolkit: 1.54.0
-      katex: 0.19.4
+      katex: 0.19.8
       khroma: 2.1.0
       marked: 16.4.2
       roughjs: 4.6.6
